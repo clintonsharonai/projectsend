@@ -7,7 +7,9 @@ use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLog;
 use App\Modules\Files\Http\Controllers\ChunkedUploadsController;
 use App\Modules\Files\Models\File;
+use App\Modules\Files\Models\Folder;
 use App\Modules\Files\Uploads\UploadSession;
+use App\Modules\Identity\Models\Role;
 use App\Modules\Identity\Models\RolePermission;
 use App\Modules\Identity\Permissions\Permission;
 use App\Modules\Identity\Permissions\SystemRole;
@@ -16,6 +18,7 @@ use App\Modules\Platform\Settings\Settings;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 
 /**
@@ -444,6 +447,89 @@ test('a folder that survives the upload still receives the file', function () {
     expect(File::query()->whereKey($fileId)->value('folder_id'))->toBe($folder->id);
 });
 
+// The same two-request gap, with the permission instead of the folder.
+// store() asks Folder::uploadableBy() before a byte is sent; if the answer
+// changes while the transfer runs, complete() is where it has to be asked
+// again, or a session opened while allowed outlives the permission that
+// allowed it. Reported by @nguyenvantiennani (GHSA-8xm4-pp4x-r3j6).
+function startPublicFolderUpload(User $staff, int $folderId): string
+{
+    $session = test()->actingAs($staff)->postJson('/uploads', [
+        'filename' => 'brochure.pdf',
+        'size' => 11,
+        'type' => 'application/pdf',
+        'folder_id' => $folderId,
+    ])->assertOk()->json('uploadId');
+
+    putPart($session, 1, 'hello world')->assertOk();
+
+    return $session;
+}
+
+function publicUploadStaff(Permission ...$permissions): User
+{
+    $role = Role::query()->create(['name' => 'Role '.Str::random(6)]);
+
+    foreach ([Permission::Upload, ...$permissions] as $permission) {
+        RolePermission::query()->create(['role_id' => $role->id, 'permission' => $permission->value]);
+    }
+
+    return User::factory()->create(['role_id' => $role->id]);
+}
+
+test('a public-folder permission revoked mid-upload keeps the file out of the folder', function () {
+    $folder = Folder::query()->create([
+        'name' => 'Brochures', 'slug' => 'brochures', 'path' => '/', 'public' => true,
+    ]);
+    $staff = publicUploadStaff(Permission::UploadToPublicFolders);
+
+    $session = startPublicFolderUpload($staff, $folder->id);
+
+    RolePermission::query()
+        ->where('role_id', $staff->role_id)
+        ->where('permission', Permission::UploadToPublicFolders->value)
+        ->delete();
+
+    // A real revoke and the completion are separate requests.
+    forgetRequestState();
+
+    $fileId = test()->actingAs($staff->fresh())->postJson("/uploads/{$session}/complete")->assertOk()->json('file_id');
+
+    // Kept, for the reason the deleted-folder case keeps it: the bytes are
+    // already here. At the root it publishes nothing.
+    $file = File::query()->findOrFail($fileId);
+    expect($file->folder_id)->toBeNull()
+        ->and($file->isEffectivelyPublic())->toBeFalse();
+});
+
+test('a folder made public mid-upload does not publish an uploader who may not publish', function () {
+    $folder = Folder::query()->create([
+        'name' => 'Drafts', 'slug' => 'drafts', 'path' => '/', 'public' => false,
+    ]);
+    $staff = publicUploadStaff();
+
+    $session = startPublicFolderUpload($staff, $folder->id);
+
+    $folder->update(['public' => true]);
+
+    $fileId = test()->actingAs($staff)->postJson("/uploads/{$session}/complete")->assertOk()->json('file_id');
+
+    expect(File::query()->whereKey($fileId)->value('folder_id'))->toBeNull();
+});
+
+test('an uploader who still may upload there still lands in the public folder', function () {
+    $folder = Folder::query()->create([
+        'name' => 'Brochures', 'slug' => 'brochures', 'path' => '/', 'public' => true,
+    ]);
+    $staff = publicUploadStaff(Permission::UploadToPublicFolders);
+
+    $session = startPublicFolderUpload($staff, $folder->id);
+
+    $fileId = test()->actingAs($staff)->postJson("/uploads/{$session}/complete")->assertOk()->json('file_id');
+
+    expect(File::query()->whereKey($fileId)->value('folder_id'))->toBe($folder->id);
+});
+
 // The isolation itself cannot be observed from inside one test, but the
 // mechanism it rests on can: parts go where the configured root says, so
 // giving each worker its own root actually holds them apart.
@@ -483,6 +569,48 @@ test('a second complete is refused while one is already finalising the session',
     $lock->release();
     $this->postJson("/uploads/{$sessionId}/complete")->assertOk();
     expect(File::query()->count())->toBe(1);
+});
+
+// #1842. A completion that outlives a proxy's timeout keeps running here,
+// and the browser's upload library answers the failed request with a
+// DELETE. Deleting the parts under the assembly failed every large upload
+// behind such a proxy.
+test('cancelling leaves an upload alone while it is being finalised', function () {
+    $this->actingAs($this->admin);
+    $sessionId = createSession(11, 'finishing.txt');
+    putPart($sessionId, 1, 'hello-');
+    putPart($sessionId, 2, 'world');
+
+    $lock = Cache::lock('upload-complete:'.$sessionId, 120);
+    expect($lock->get())->toBeTrue();
+
+    $this->deleteJson("/uploads/{$sessionId}")->assertStatus(409);
+
+    expect(is_file(partsRoot().'/'.$sessionId.'/1.part'))->toBeTrue()
+        ->and(UploadSession::query()->find($sessionId))->not->toBeNull();
+
+    $lock->release();
+    $this->postJson("/uploads/{$sessionId}/complete")->assertOk();
+    expect(File::query()->count())->toBe(1);
+});
+
+test('the stale-upload sweep skips an upload that is being finalised', function () {
+    $this->actingAs($this->admin);
+    $sessionId = createSession(11, 'slow.txt');
+    putPart($sessionId, 1, 'hello-');
+    UploadSession::query()->whereKey($sessionId)->update(['created_at' => now()->subDays(2)]);
+
+    $lock = Cache::lock('upload-complete:'.$sessionId, 120);
+    expect($lock->get())->toBeTrue();
+
+    $this->artisan('projectsend:purge-stale-uploads')->assertSuccessful();
+
+    expect(is_file(partsRoot().'/'.$sessionId.'/1.part'))->toBeTrue()
+        ->and(UploadSession::query()->find($sessionId))->not->toBeNull();
+
+    $lock->release();
+    $this->artisan('projectsend:purge-stale-uploads')->assertSuccessful();
+    expect(UploadSession::query()->find($sessionId))->toBeNull();
 });
 
 /**
@@ -672,4 +800,61 @@ test('one account cannot hold unlimited sessions open', function () {
         'size' => 1024,
         'type' => 'application/octet-stream',
     ])->assertStatus(422)->assertJsonValidationErrors('filename');
+});
+
+test('a truncated request is not advertised as a resumable part and can be retried', function () {
+    $this->actingAs($this->admin);
+    $sessionId = createSession(11, 'interrupted.txt');
+    $url = $this->getJson("/uploads/{$sessionId}/parts/1/sign")->assertOk()->json('url');
+
+    $this->call('PUT', $url, [], [], [], ['CONTENT_LENGTH' => '11'], 'hello')->assertStatus(400);
+    $this->getJson("/uploads/{$sessionId}/parts")->assertOk()->assertExactJson([]);
+    expect((int) UploadSession::findOrFail($sessionId)->staged_bytes)->toBe(0);
+    expect(glob(partsRoot().'/'.$sessionId.'/.upload-*'))->toBe([]);
+
+    $this->call('PUT', $url, [], [], [], ['CONTENT_LENGTH' => '11'], 'hello-world')->assertOk();
+    $fileId = $this->postJson("/uploads/{$sessionId}/complete")->assertOk()->json('file_id');
+    expect(Storage::disk('files')->get(File::findOrFail($fileId)->path))->toBe('hello-world');
+});
+
+test('an interrupted replacement preserves the previously completed part', function () {
+    $this->actingAs($this->admin);
+    $sessionId = createSession(11, 'replacement.txt');
+    putPart($sessionId, 1, 'hello-world')->assertOk();
+    $url = $this->getJson("/uploads/{$sessionId}/parts/1/sign")->assertOk()->json('url');
+    $this->call('PUT', $url, [], [], [], ['CONTENT_LENGTH' => '11'], 'hello')->assertStatus(400);
+    expect((int) UploadSession::findOrFail($sessionId)->staged_bytes)->toBe(11);
+    $this->getJson("/uploads/{$sessionId}/parts")->assertOk()->assertJson([
+        ['PartNumber' => 1, 'Size' => 11, 'ETag' => md5('hello-world')],
+    ]);
+});
+
+test('finalization refuses contiguous but truncated legacy parts without deleting them', function () {
+    $this->actingAs($this->admin);
+    $sessionId = createSession(11, 'legacy.txt');
+    putPart($sessionId, 1, 'hello')->assertOk();
+    $this->postJson("/uploads/{$sessionId}/complete")->assertStatus(422)->assertJsonValidationErrors('parts');
+    expect(File::count())->toBe(0);
+    expect(UploadSession::find($sessionId))->not->toBeNull();
+    expect(file_get_contents(partsRoot().'/'.$sessionId.'/1.part'))->toBe('hello');
+    putPart($sessionId, 1, 'hello-world')->assertOk();
+    $this->postJson("/uploads/{$sessionId}/complete")->assertOk();
+});
+
+test('a file type restricted while the upload was open is refused when it completes', function () {
+    $settings = app(Settings::class);
+    $settings->set(Setting::UploadTypeRestriction, 'none');
+    $this->actingAs($this->admin);
+    $sessionId = createSession(5, 'payload.exe');
+    putPart($sessionId, 1, 'hello');
+
+    // The administrator restricts file types before it finishes.
+    $settings->set(Setting::UploadTypeRestriction, 'all');
+    $settings->set(Setting::AllowedUploadExtensions, ['pdf']);
+
+    $this->postJson("/uploads/{$sessionId}/complete")->assertStatus(422)->assertJsonValidationErrors('filename');
+
+    expect(File::query()->where('original_name', 'payload.exe')->exists())->toBeFalse()
+        ->and(UploadSession::query()->find($sessionId))->toBeNull()
+        ->and(is_dir(partsRoot().'/'.$sessionId))->toBeFalse();
 });

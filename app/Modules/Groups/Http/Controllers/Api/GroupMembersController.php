@@ -13,6 +13,7 @@ use App\Modules\Groups\Http\Resources\Api\GroupResource;
 use App\Modules\Groups\Models\Group;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class GroupMembersController extends Controller
@@ -24,8 +25,17 @@ class GroupMembersController extends Controller
 
     public function store(Request $request, Group $group): GroupResource
     {
+        $actor = $request->user();
+        assert($actor instanceof User);
+
+        // For a client-scoped actor, an id off their roster is refused the
+        // same way as one that does not exist. Asking exists:users first,
+        // then "only clients", then the roster, told them which ids were
+        // accounts and which of those were staff.
+        $reach = $this->scope->assignableClientIds($actor);
+
         $validated = $request->validate([
-            'user_id' => ['required', 'integer', 'exists:users,id'],
+            'user_id' => ['required', 'integer', $reach === null ? 'exists:users,id' : Rule::in($reach)],
         ]);
 
         $client = User::query()->findOrFail((int) $validated['user_id']);
@@ -40,9 +50,6 @@ class GroupMembersController extends Controller
             ]);
         }
 
-        $actor = $request->user();
-        assert($actor instanceof User);
-
         // Membership is a library boundary, not just a list: joining a
         // group hands the new member everything shared with it, and if
         // that member is one of the actor's own clients,
@@ -55,15 +62,26 @@ class GroupMembersController extends Controller
         // a retried request is safe.
         $group->members()->syncWithoutDetaching([$client->id]);
 
-        $this->activity->log(Action::GroupMemberAdded, subject: $group, context: ['member' => $client->name]);
+        $this->activity->log(Action::GroupMemberAdded, subject: $group, context: ['member' => $client->name, 'member_id' => $client->id]);
 
         return $this->response($group, $actor);
     }
 
-    public function destroy(Request $request, Group $group, User $member): GroupResource
+    /**
+     * @param  int  $member  The member ID
+     */
+    public function destroy(Request $request, Group $group, int $member): GroupResource
     {
         $actor = $request->user();
         assert($actor instanceof User);
+
+        // Looked up only once the actor may name the account at all.
+        // Bound by the route, an id that was nobody answered 404 and an
+        // off-roster account 403, which told a client-scoped staff member
+        // which ids are accounts; the add form already stopped saying so.
+        $reach = $this->scope->assignableClientIds($actor);
+        abort_if($reach !== null && ! in_array($member, $reach, true), 403);
+        $member = User::query()->findOrFail($member);
 
         // The same boundary as store(): taking somebody out of a group
         // is a decision about their access, and about a group.
@@ -71,7 +89,7 @@ class GroupMembersController extends Controller
 
         $group->members()->detach($member->id);
 
-        $this->activity->log(Action::GroupMemberRemoved, subject: $group, context: ['member' => $member->name]);
+        $this->activity->log(Action::GroupMemberRemoved, subject: $group, context: ['member' => $member->name, 'member_id' => $member->id]);
 
         return $this->response($group, $actor);
     }

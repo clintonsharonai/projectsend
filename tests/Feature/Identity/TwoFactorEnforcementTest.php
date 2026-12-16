@@ -150,3 +150,59 @@ test('enrolment can actually be started under enforcement', function () {
         fn (AssertableInertia $page) => $page->where('pending', true)
     );
 });
+
+test('requiring two-factor ends the API tokens of accounts it newly covers without it', function () {
+    $admin = User::factory()->create();
+    $without = User::factory()->client()->create();
+    $enrolled = User::factory()->client()->create(['two_factor_confirmed_at' => now()]);
+    $staff = User::factory()->create();
+
+    $without->createToken('zap');
+    $enrolled->createToken('zap');
+    $staff->createToken('zap');
+
+    $this->actingAs($admin)->patch('/system/settings/security', [
+        'two_factor_enforcement' => 'clients',
+        'password_min_length' => 12,
+        'password_reject_breached' => true,
+    ])->assertRedirect();
+
+    expect($without->tokens()->count())->toBe(0)
+        ->and($enrolled->tokens()->count())->toBe(1)
+        // Not covered by "clients".
+        ->and($staff->tokens()->count())->toBe(1);
+
+    // Saving again with the same requirement ends nothing new.
+    $later = $without->createToken('again');
+    $this->actingAs($admin)->patch('/system/settings/security', [
+        'two_factor_enforcement' => 'clients',
+        'password_min_length' => 12,
+        'password_reject_breached' => true,
+    ])->assertRedirect();
+    expect($without->tokens()->count())->toBe(1);
+});
+
+test('turning off or resetting a required second factor ends the API tokens it was guarding', function () {
+    app(Settings::class)->set(Setting::TwoFactorEnforcement, 'staff');
+    $admin = User::factory()->create(['two_factor_confirmed_at' => now()]);
+
+    $self = User::factory()->create(['two_factor_confirmed_at' => now(), 'two_factor_secret' => 'x']);
+    $self->createToken('zap');
+    $this->actingAs($self)
+        ->withSession(['auth.password_confirmed_at' => time()])
+        ->delete('/settings/two-factor')
+        ->assertRedirect();
+    expect($self->fresh()->hasTwoFactorEnabled())->toBeFalse()
+        ->and($self->tokens()->count())->toBe(0);
+
+    $reset = User::factory()->create(['two_factor_confirmed_at' => now()]);
+    $reset->createToken('zap');
+    app(\App\Modules\Identity\TwoFactor\TwoFactorAdministration::class)->reset($reset);
+    expect($reset->tokens()->count())->toBe(0);
+
+    // Nothing requires it for clients, so a client's reset ends nothing.
+    $client = User::factory()->client()->create(['two_factor_confirmed_at' => now()]);
+    $client->createToken('zap');
+    app(\App\Modules\Identity\TwoFactor\TwoFactorAdministration::class)->reset($client);
+    expect($client->tokens()->count())->toBe(1);
+});

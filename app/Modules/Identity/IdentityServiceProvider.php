@@ -9,6 +9,7 @@ use App\Modules\Identity\Console\CreateAdminCommand;
 use App\Modules\Identity\Console\EnsureSystemRolesCommand;
 use App\Modules\Identity\Console\EraseAccountCommand;
 use App\Modules\Identity\Console\PurgeErasuresCommand;
+use App\Modules\Identity\Console\StaffPasswordsOnCommand;
 use App\Modules\Identity\Ldap\LdapDirectory;
 use App\Modules\Identity\Ldap\LdapRecordDirectory;
 use App\Modules\Identity\Permissions\Permission;
@@ -22,7 +23,12 @@ class IdentityServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
-        $this->app->singleton(PermissionChecker::class);
+        // Scoped, not a singleton: it remembers a role's keys, and that
+        // memory must not outlive one unit of work. A web request ends the
+        // process anyway, but a queue worker runs job after job in one, and
+        // a singleton would keep honouring a permission revoked between
+        // them. The worker forgets scoped instances before every job.
+        $this->app->scoped(PermissionChecker::class);
 
         // Bound to the interface, not resolved concretely, so a test can
         // swap in a fake directory and exercise the whole login flow —
@@ -47,12 +53,20 @@ class IdentityServiceProvider extends ServiceProvider
             );
         }
 
+        // Administrators only, whatever else a role holds. For the few
+        // settings that decide how people prove who they are: whoever can
+        // point sign-in at a provider or a directory they run can sign in
+        // as anybody, the administrator included, so holding edit_settings
+        // must not be enough to change them.
+        Gate::define('administer', fn (User $user): bool => $user->isStaff() && $user->role?->is_administrator === true);
+
         if ($this->app->runningInConsole()) {
             $this->commands([
                 CreateAdminCommand::class,
                 EnsureSystemRolesCommand::class,
                 EraseAccountCommand::class,
                 PurgeErasuresCommand::class,
+                StaffPasswordsOnCommand::class,
             ]);
         }
     }

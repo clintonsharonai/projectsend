@@ -112,7 +112,7 @@ export default function ApiDashboard({ summary, daily, tokens, recent_actions, t
                                 : t('Your tokens and what they have been doing.')
                         }
                     />
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                         {scope.can_view_install_wide && (
                             <Button variant="outline" size="sm" onClick={toggleScope}>
                                 {scope.install_wide ? t('Show only mine') : t('Show all tokens')}
@@ -185,7 +185,7 @@ export default function ApiDashboard({ summary, daily, tokens, recent_actions, t
                         {tokens.length === 0 ? (
                             <p className="text-muted-foreground text-sm">{t('No tokens yet.')}</p>
                         ) : (
-                            <div className="overflow-x-auto rounded-lg border">
+                            <div className="relative overflow-x-auto rounded-lg border">
                                 <table className="w-full text-sm">
                                     <thead className="bg-muted/50 text-left">
                                         <tr>

@@ -38,6 +38,7 @@ use App\Modules\Groups\Http\Controllers\GroupsController;
 use App\Modules\Groups\Http\Controllers\MembershipRequestsController;
 use App\Modules\Groups\Http\Controllers\MyGroupsController;
 use App\Modules\Groups\Http\Controllers\PublicFoldersController;
+use App\Modules\Groups\Http\Controllers\PublicZipDownloadsController;
 use App\Modules\Groups\Http\Controllers\PublicGroupsController;
 use App\Modules\Identity\Http\Controllers\AccountConversionController;
 use App\Modules\Identity\Http\Controllers\RolesController;
@@ -113,6 +114,8 @@ Route::middleware(['auth'])->group(function () {
     // Files: staff management + downloads (policy-authorized for both
     // staff and assigned clients; bytes served by nginx via X-Accel).
     Route::get('files', [FoldersController::class, 'index'])->middleware(['staff', 'can:upload'])->name('files.index');
+    // Before files/{file}, which would otherwise read "selection" as a file id.
+    Route::get('files/selection', [FoldersController::class, 'selection'])->middleware(['staff', 'can:upload'])->name('files.selection');
     Route::get('files/upload', [FilesController::class, 'create'])->middleware(['staff', 'can:upload'])->name('files.create');
     // No page posts here anymore — files/create.tsx uses the chunked
     // uploads.* endpoints below. Kept as a plain synchronous
@@ -199,8 +202,10 @@ Route::middleware(['auth'])->group(function () {
     // per-file and per-comment inside the controller, through the policy
     // and VisibleCommentScope.
     Route::get('files/{file}/comments', [FileCommentsController::class, 'index'])->name('files.comments.index');
-    Route::post('files/{file}/comments', [FileCommentsController::class, 'store'])->name('files.comments.store');
-    Route::patch('comments/{comment}', [FileCommentsController::class, 'update'])->name('comments.update');
+    // Each post writes a row, a log entry and a bell entry for everybody
+    // watching the file; the visitor form already had its own limit.
+    Route::post('files/{file}/comments', [FileCommentsController::class, 'store'])->middleware('throttle:20,1,comment-post')->name('files.comments.store');
+    Route::patch('comments/{comment}', [FileCommentsController::class, 'update'])->middleware('throttle:20,1,comment-edit')->name('comments.update');
     Route::delete('comments/{comment}', [FileCommentsController::class, 'destroy'])->name('comments.destroy');
     // Where a comment notification lands — staff and clients have no page
     // in common, so the redirect resolves it per viewer.
@@ -346,7 +351,8 @@ Route::middleware(['auth'])->group(function () {
     Route::patch('groups/{group}', [GroupsController::class, 'update'])->middleware(['staff', 'can:edit_groups'])->name('groups.update');
     Route::delete('groups/{group}', [GroupsController::class, 'destroy'])->middleware(['staff', 'can:delete_groups'])->name('groups.destroy');
     Route::post('groups/{group}/members', [GroupMembersController::class, 'store'])->middleware(['staff', 'can:edit_groups'])->name('groups.members.store');
-    Route::delete('groups/{group}/members/{member}', [GroupMembersController::class, 'destroy'])->middleware(['staff', 'can:edit_groups'])->name('groups.members.destroy');
+    Route::delete('groups/{group}/members/{member}', [GroupMembersController::class, 'destroy'])->middleware(['staff', 'can:edit_groups'])->name('groups.members.destroy')
+            ->whereNumber('member');
 
     Route::middleware(['staff', 'can:approve_groups_memberships_requests'])->group(function () {
         Route::get('membership-requests', [MembershipRequestsController::class, 'index'])->name('membership-requests.index');
@@ -437,6 +443,17 @@ Route::get('{publicSlug}/files/{file:slug}/thumbnail', [PublicGroupsController::
 // download ever would. Its own bucket, like every route in this block.
 Route::get('{publicSlug}/files/{file:slug}/preview', [PublicGroupsController::class, 'preview'])->middleware('throttle:240,1,public-preview')->name('public.preview')->fallback();
 Route::get('{publicSlug}/files/{file:slug}/download', [PublicGroupsController::class, 'download'])->middleware('throttle:30,1,public-download')->name('public.download')->fallback();
+// Visitors downloading files they ticked as one zip (#1840). Off unless an
+// administrator turns it on, and behind the zip capability like every other
+// route that queues a build (ZipDownloadCapabilityTest). Asking for a build
+// gets the tightest bucket in this block: anybody can, and each one holds
+// the zips worker. The status poll runs every two seconds while a build is
+// prepared, so it gets room of its own.
+Route::middleware('capability:downloads.zip')->group(function () {
+    Route::post('{publicSlug}/zip-downloads', [PublicZipDownloadsController::class, 'store'])->middleware('throttle:5,1,public-zip')->name('public.zip-downloads.store')->fallback();
+    Route::get('{publicSlug}/zip-downloads/{zipDownload}', [PublicZipDownloadsController::class, 'show'])->middleware('throttle:120,1,public-zip-status')->name('public.zip-downloads.show')->fallback();
+    Route::get('{publicSlug}/zip-downloads/{zipDownload}/download', [PublicZipDownloadsController::class, 'download'])->middleware('throttle:10,1,public-zip-download')->name('public.zip-downloads.download')->fallback();
+});
 // Must be registered before the generic {groupSlug} catch-all below, or
 // "folders" would be swallowed as a group slug value first.
 Route::get('{publicSlug}/folders/{folderSlug}', [PublicFoldersController::class, 'show'])->middleware('throttle:60,1,public-browse')->name('public.folder')->fallback();

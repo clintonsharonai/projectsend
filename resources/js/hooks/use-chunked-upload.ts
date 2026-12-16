@@ -6,7 +6,7 @@ import Spanish from '@uppy/locales/lib/es_ES';
 import { useEffect, useRef, useState } from 'react';
 
 import { useAppliedTheme } from '@/hooks/use-applied-theme';
-import { apiFetch } from '@/lib/uploads-api';
+import { apiFetch, outcomeUnknown } from '@/lib/uploads-api';
 
 interface UseChunkedUploadOptions {
     maxFileSizeMb: number;
@@ -26,6 +26,13 @@ interface UseChunkedUploadOptions {
      * prop would be captured stale when the picker is used after mount.
      */
     previousFileId?: number | null;
+    /**
+     * Recreate a dropped folder's subfolders (#1840) by sending each file's
+     * path inside it. Off for anyone who may not create folders: the server
+     * would refuse the paths, so their drop flattens as it always did. Held
+     * in a ref like description, for the same reason.
+     */
+    keepFolders?: boolean;
     onFileUploaded?: (fileId: number) => void;
     /** The server refused the version link, but the upload itself succeeded. */
     onVersionError?: (message: string) => void;
@@ -52,6 +59,11 @@ export function useChunkedUploadUppy(options: UseChunkedUploadOptions): { uppy: 
         descriptionRef.current = options.description;
     }, [options.description]);
 
+    const keepFoldersRef = useRef(options.keepFolders ?? false);
+    useEffect(() => {
+        keepFoldersRef.current = options.keepFolders ?? false;
+    }, [options.keepFolders]);
+
     const previousFileIdRef = useRef(options.previousFileId);
     useEffect(() => {
         previousFileIdRef.current = options.previousFileId;
@@ -63,6 +75,16 @@ export function useChunkedUploadUppy(options: UseChunkedUploadOptions): { uppy: 
                 ? Math.min(options.maxFileSizeMb * 1024 * 1024, options.remainingBytes)
                 : options.maxFileSizeMb * 1024 * 1024
             : (options.remainingBytes ?? null);
+
+    // Uploads whose completion request failed without a real answer from
+    // the server. Uppy cancels an upload whenever completion fails, but a
+    // completion that ran past a proxy's timeout is still assembling the
+    // file on the server, and will most likely finish (#1842). Cancelling
+    // it would only throw the finished work away, so for these the cancel
+    // is skipped; the server sweeps anything truly abandoned after a day.
+    // A ref, so the Uppy instance below, built once, and every render agree
+    // on the one set.
+    const unsettledCompletions = useRef(new Set<string>()).current;
 
     const [uppy] = useState(() =>
         new Uppy({
@@ -78,7 +100,12 @@ export function useChunkedUploadUppy(options: UseChunkedUploadOptions): { uppy: 
             shouldUseMultipart: true,
             getChunkSize: () => options.partSizeMb * 1024 * 1024,
             async createMultipartUpload(file) {
+                // Set by Uppy for files that came out of a dropped or picked
+                // folder: "/Project_A/Drawings/plan.pdf". Null otherwise.
+                const relativePath = (file.meta as { relativePath?: string | null }).relativePath ?? null;
+
                 return apiFetch<{ uploadId: string; key: string }>(route('uploads.store'), 'POST', {
+                    relative_path: keepFoldersRef.current && relativePath ? relativePath : undefined,
                     filename: file.name,
                     size: file.size,
                     type: file.type,
@@ -94,10 +121,15 @@ export function useChunkedUploadUppy(options: UseChunkedUploadOptions): { uppy: 
                 return apiFetch<{ PartNumber: number; Size: number; ETag: string }[]>(route('uploads.parts.index', { session: uploadId }), 'GET');
             },
             async completeMultipartUpload(_file, { uploadId }) {
-                const result = await apiFetch<{ location: string; file_id: number; version_error: string | null }>(
-                    route('uploads.complete', { session: uploadId }),
-                    'POST',
-                );
+                let result: { location: string; file_id: number; version_error: string | null };
+
+                try {
+                    result = await apiFetch(route('uploads.complete', { session: uploadId }), 'POST');
+                } catch (error) {
+                    if (outcomeUnknown(error)) unsettledCompletions.add(uploadId);
+                    throw error;
+                }
+
                 options.onFileUploaded?.(result.file_id);
 
                 // The bytes are stored and the row is real; only the version
@@ -108,6 +140,8 @@ export function useChunkedUploadUppy(options: UseChunkedUploadOptions): { uppy: 
                 return { location: result.location };
             },
             async abortMultipartUpload(_file, { uploadId }) {
+                if (uploadId !== undefined && unsettledCompletions.delete(uploadId)) return;
+
                 await apiFetch(route('uploads.destroy', { session: uploadId }), 'DELETE');
             },
         }),

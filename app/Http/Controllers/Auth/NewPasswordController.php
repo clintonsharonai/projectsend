@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Auth;
 use App\Http\Controllers\Controller;
 use App\Modules\Identity\AuthSource;
 use App\Modules\Identity\Ldap\LdapAuthenticator;
+use App\Modules\Identity\StaffSignInPolicy;
+use App\Modules\Mcp\OAuth\Grants;
 use Illuminate\Auth\Events\PasswordReset;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -15,11 +17,13 @@ use Illuminate\Validation\Rules;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
+use App\Modules\Identity\Social\ProviderLinks;
 
 class NewPasswordController extends Controller
 {
     public function __construct(
         private readonly LdapAuthenticator $ldap,
+        private readonly StaffSignInPolicy $staffSignIn,
     ) {}
 
     /**
@@ -121,9 +125,25 @@ class NewPasswordController extends Controller
                     ]);
                 }
 
+                // Same place and same reasoning: staff who must sign in
+                // through a provider would otherwise get a password back
+                // from their mailbox, which is the hole StaffSignInPolicy
+                // closes. The link was asked for like any other, so that
+                // asking says nothing; only its holder reads this.
+                $provider = $this->staffSignIn->providerFor($user);
+
+                if ($provider !== null) {
+                    throw ValidationException::withMessages([
+                        'email' => [__('Staff sign in with :provider here, so there is no password to set. Use the :provider button on the sign-in page.', ['provider' => $provider->label()])],
+                    ]);
+                }
+
                 $attributes = [
                     'password' => Hash::make($request->password),
                     'remember_token' => Str::random(60),
+                    // The reset link went to this address and came back:
+                    // it is proven now, whoever typed it in first.
+                    'email_verified_at' => $user->email_verified_at ?? now(),
                 ];
 
                 // `social` records that the account came into existence
@@ -145,6 +165,15 @@ class NewPasswordController extends Controller
                 }
 
                 $user->forceFill($attributes)->save();
+
+                // A reset is how somebody takes an account back. Browser
+                // sessions end on their own (AuthenticateSession reads the
+                // hash), but API tokens and assistant connections do not,
+                // and whoever held the old password may have made one.
+                // Same as when staff replace a password (StaffAccounts).
+                $user->tokens()->delete();
+                app(Grants::class)->revokeAllFor($user, 'password reset');
+                app(ProviderLinks::class)->endAllFor($user);
 
                 event(new PasswordReset($user));
             }

@@ -234,22 +234,23 @@ export function AppSidebar() {
             // Who gets an account, and how they prove who they are.
             { title: t('Clients'), url: '/system/settings/clients', when: settings },
             { title: t('Security'), url: '/system/settings/security', when: settings },
-            { title: t('LDAP'), url: '/system/settings/ldap', when: settings },
-            { title: t('Social login'), url: '/system/settings/social-login', when: settings },
+            { title: t('LDAP'), url: '/system/settings/ldap', when: settings && auth.is_administrator },
+            { title: t('Social login'), url: '/system/settings/social-login', when: settings && auth.is_administrator },
             { title: t('CAPTCHA'), url: '/system/settings/captcha', when: settings && capabilities.includes('captcha.configure') },
 
             // Files: where they land, how long they stay, who can see them.
             { title: t('Uploads'), url: '/system/settings/uploads', when: settings },
-            { title: t('Storage'), url: '/system/settings/storage', when: settings && capabilities.includes('storage.configure') },
+            { title: t('Storage'), url: '/system/settings/storage', when: settings && auth.is_administrator && capabilities.includes('storage.configure') },
             { title: t('Downloads'), url: '/system/settings/downloads', when: settings },
             { title: t('File retention'), url: '/system/settings/file-retention', when: settings },
             { title: t('Virus scanning'), url: '/system/settings/virus-scanning', when: settings },
             { title: t('Comments'), url: '/system/settings/comments', when: settings },
+            { title: t('AI assistants'), url: '/system/settings/ai-assistants', when: settings && capabilities.includes('ai.connector') },
             { title: t('Public listing'), url: '/system/settings/public-listing', when: settings },
             { title: t('Privacy'), url: '/system/settings/privacy', when: settings },
 
             // Outgoing mail: the transport, then what it says.
-            { title: t('Email'), url: '/system/settings/email', when: settings },
+            { title: t('Email'), url: '/system/settings/email', when: settings && auth.is_administrator },
             { title: t('Email templates'), url: '/system/settings/email-templates', when: can('edit_email_templates') },
 
             // Housekeeping.

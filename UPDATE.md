@@ -194,7 +194,10 @@ The script is not magic, and there is no harm in running the steps yourself:
 cd /var/www/projectsend
 sudo -u www-data php artisan down
 # unpack the release over this directory, keeping .env and storage/
-sudo chown -R www-data:www-data .
+sudo chown -R root:www-data . && sudo chmod -R go-w .
+sudo chown -R www-data:www-data storage bootstrap/cache
+sudo chmod 640 .env
+sudo ln -sfn "$PWD/storage/app/public" public/storage
 sudo -u www-data php artisan projectsend:update
 sudo systemctl reload php8.4-fpm        # not optional — see below
 sudo systemctl restart projectsend-worker
@@ -209,6 +212,31 @@ new version the whole time you are trying to work out why.
 
 If it happens anyway, ProjectSend now says so: staff see a banner naming the version being served,
 the version that was installed, and the command that fixes it.
+
+### Keeping your own service providers
+
+An update overwrites every file the release contains, `bootstrap/providers.php` included, so a
+line you added there is gone afterwards. Files the release does *not* contain are left where they
+are. That is what `bootstrap/providers.local.php` is for. No release ships it, and when it exists,
+ProjectSend loads the providers it lists after its own:
+
+```php
+<?php
+
+// bootstrap/providers.local.php
+return [
+    App\Providers\AcmeServiceProvider::class,
+];
+```
+
+Put the class itself somewhere the release does not ship either, such as
+`app/Providers/AcmeServiceProvider.php`. A local provider is the update-safe place for anything the
+registries accept. For example, an email theme of your own: register it on `EmailThemeRegistry` in
+`boot()`, and put its stylesheet at `resources/views/vendor/mail/html/themes/<key>.css`. Because the
+local providers boot after ProjectSend's, one of them can also replace a theme ProjectSend
+registered.
+
+If the file names a class that no longer exists, that provider is skipped. The site still loads.
 
 ---
 
@@ -235,8 +263,10 @@ It exits on `queue:restart` only once it finishes its current job, and something
 again. Check the service INSTALL.md sets up: `sudo systemctl status projectsend-worker`.
 
 **Permission errors after unpacking.**
-Step 2's `chown`. `storage/` and `bootstrap/cache/` must be writable by the web server user — the
-same requirement as [INSTALL.md](INSTALL.md) step 4.
+Step 2's `chown`. `storage/` and `bootstrap/cache/` must be writable by the web server user, and
+everything else owned by root — the same layout as [INSTALL.md](INSTALL.md) step 4. Installations
+from before 2.8.1 gave the whole directory to the web server user; `update.sh` changes that on its
+next run.
 
 **You need to go back.**
 

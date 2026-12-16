@@ -6,6 +6,7 @@ namespace App\Modules\Files\Models;
 
 use App\Models\User;
 use App\Modules\Files\Access\StaffLibraryScope;
+use App\Modules\Files\Folders\FolderReach;
 use App\Modules\Groups\Models\Group;
 use App\Support\Concerns\HasUniqueSlug;
 use Illuminate\Database\Eloquent\Builder;
@@ -184,7 +185,13 @@ class Folder extends Model
      * client uploads and their role permits uploading into public folders
      * at all.
      */
-    public static function uploadableBy(User $user, ?self $folder): bool
+    /**
+     * @param  list<int>|null  $visibleIds  for a caller asking about a whole
+     *                                       list it already read through
+     *                                       visibleToClient(), so the client
+     *                                       half does not ask again per folder
+     */
+    public static function uploadableBy(User $user, ?self $folder, ?array $visibleIds = null): bool
     {
         if ($folder === null) {
             return true;
@@ -192,6 +199,16 @@ class Folder extends Model
 
         if ($user->isStaff()) {
             if (! app(StaffLibraryScope::class)->allowsFolder($user, $folder)) {
+                return false;
+            }
+
+            // Reaching the folder is not the same as being allowed to share
+            // with everybody it reaches. A folder shared with one of this
+            // staff member's clients and with somebody else's is in their
+            // library, and putting a file there shared it with both. A
+            // client-scoped staff member shares only with their own clients,
+            // so they may place only where every recipient is theirs.
+            if (! app(FolderReach::class)->withinRosterOf($user, $folder)) {
                 return false;
             }
 
@@ -217,8 +234,43 @@ class Folder extends Model
                 || $user->can('upload_to_public_folders');
         }
 
-        return $folder->isOwnedBy($user)
-            || ($folder->public && $folder->allow_client_uploads && $user->can('upload_to_public_folders'));
+        // Owning a folder counts only while it is in their sight: a folder a
+        // client made inside one staff shared and then unshared is no
+        // longer theirs to see, rename or delete (FolderPolicy), and
+        // whatever they put in it would reach whoever it is shared with
+        // next.
+        $owns = $folder->isOwnedBy($user)
+            && ($visibleIds !== null
+                ? in_array($folder->id, $visibleIds, true)
+                : self::query()->visibleToClient($user)->whereKey($folder->id)->exists());
+
+        if (! $folder->isEffectivelyPublic()) {
+            // Their own folder, and one only they can see. A client's folder
+            // inside a folder staff shared with a group, or with several
+            // clients, showed everything they put in it to all of them.
+            return $owns && ! app(FolderReach::class)->reachesOthersThan($user, $folder);
+        }
+
+        // Owning the folder is not enough once it is public, and a client's
+        // own folder is public whenever it sits inside a public one: the
+        // flag is inherited. Owning it alone let a client create a folder
+        // inside a public folder that staff kept closed to client uploads,
+        // upload into it, and publish (GHSA-65c7-3fpf-q89h). So a client
+        // placing into anything public needs the permission, and every
+        // public folder on the way up must opt into client uploads.
+        if (! $user->can('upload_to_public_folders')) {
+            return false;
+        }
+
+        if (! $owns && ! $folder->public) {
+            return false;
+        }
+
+        return ! self::query()
+            ->whereIn('id', [$folder->id, ...$folder->ancestorIds()])
+            ->where('public', true)
+            ->where('allow_client_uploads', false)
+            ->exists();
     }
 
     /**
@@ -250,19 +302,44 @@ class Folder extends Model
 
     /**
      * Folders visible to a client: any folder shared with them or their
-     * groups (plus every descendant of such a folder, live subtree), or
-     * any folder they created themselves, anywhere in that visible tree
-     * (see MyFoldersController::store's parent_id validation, which only
-     * ever lets a client nest a new folder inside this same set).
+     * groups (plus every descendant of such a folder, live subtree), and
+     * the folders they created in a tree of their own.
+     *
+     * "A tree of their own" is one whose top-level folder they created:
+     * their home folder, or a folder they made at the top of the library
+     * where there are no homes. A folder they created inside a folder
+     * staff shared with them is visible through that share and only while
+     * it lasts. Owning the folder used to be enough wherever it sat, so
+     * unsharing the parent, or moving the folder, left the client with it
+     * and with every file staff later filed there, for whoever it was
+     * meant for. Visibility follows the share.
      *
      * @param  Builder<Folder>  $query
      */
     public function scopeVisibleToClient(Builder $query, User $client): void
     {
         $sharedIds = self::sharedFolderIds($client);
+        $ownRoots = self::ownRoots($client);
 
-        $query->where(function (Builder $inner) use ($sharedIds, $client): void {
-            $inner->where('created_by', $client->id);
+        $query->where(function (Builder $inner) use ($sharedIds, $ownRoots, $client): void {
+            if ($ownRoots->isNotEmpty()) {
+                $inner->where(function (Builder $own) use ($ownRoots, $client): void {
+                    $own->where('created_by', $client->id)->where(function (Builder $tree) use ($ownRoots): void {
+                        $tree->whereIn('id', $ownRoots->modelKeys());
+
+                        // By the root's own path, not by '/{id}/': a home
+                        // staff moved into another folder is not at the
+                        // top, and its subtree starts under that folder.
+                        foreach ($ownRoots as $root) {
+                            $tree->orWhere('path', 'like', $root->subtreePathPrefix().'%');
+                        }
+                    });
+                });
+            } else {
+                // Nothing of their own: start from an empty match so the
+                // shares below are or'ed onto something false.
+                $inner->whereRaw('1 = 0');
+            }
 
             if ($sharedIds !== []) {
                 $inner->orWhereIn('id', $sharedIds);
@@ -299,6 +376,27 @@ class Folder extends Model
                 $inner->orWhere('path', 'like', $public->subtreePathPrefix().'%');
             }
         });
+    }
+
+    /**
+     * The roots of the trees that are the client's by creation rather than
+     * by a share: top-level folders they created, and their home folder
+     * wherever it sits.
+     *
+     * The home is named for them and exists to say whose things these are,
+     * so it stays their root when staff move it into a folder of their own
+     * to tidy the library (#1846, #1847). Being inside that folder shows
+     * the client nothing else in it. Any other folder a client made below
+     * the top is theirs only through the share it was made in.
+     *
+     * @return \Illuminate\Database\Eloquent\Collection<int, Folder>
+     */
+    public static function ownRoots(User $client): \Illuminate\Database\Eloquent\Collection
+    {
+        return self::query()
+            ->where('created_by', $client->id)
+            ->where(fn (Builder $root) => $root->whereNull('parent_id')->orWhere('home_for_user_id', $client->id))
+            ->get(['id', 'path']);
     }
 
     /**

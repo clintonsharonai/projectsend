@@ -10,6 +10,308 @@ Anything under **⚠️ Important — do these yourself** is something you have 
 we did. It sits at the top of a release for that reason. Older entries call the same section
 **Upgrade notes**.
 
+## 2.10.0 — 23 November 2026
+
+A default expiry for new files and a second logo for dark mode, plus fixes for large uploads and
+imports, client home folders moved inside other folders, and a PHP security update in the Docker
+image.
+
+### ⚠️ Important — do these yourself
+
+Everything else happens on its own. This one does not, and it does not stop the upgrade.
+
+- **If you installed from the zip, update PHP on your server to 8.4.28 or later.** PHP 8.4.28 fixes
+  two session bugs that can let a request run code on the server. Docker users get it with this
+  release's image. Until you can update, setting `session.upload_progress.enabled = Off` in your
+  `php.ini` closes the path both bugs take; ProjectSend does not use that PHP feature.
+
+### Worth knowing before you upgrade
+
+Nothing here needs doing. These are changes you may notice.
+
+- **Building your own Docker image now needs PHP 8.4.28.** The build stops on anything older and
+  tells you to run `docker pull php:8.4-fpm-alpine` first.
+- **A large upload behind a reverse proxy with a short timeout now finishes.** When the proxy gives
+  up while the file is still being put together, the browser may still say the upload failed, but
+  the file appears in the list once the server is done. Before, the upload was thrown away.
+- **A large orphan file's checksum arrives a few minutes after it is imported.** Files over 256 MB
+  are imported at once and hashed in the background, on the worker that builds zip downloads. If you
+  run your own worker, it must listen on `--queue=default,zips`, as INSTALL.md already says.
+- **For API users:** `DELETE /uploads/{session}` now answers `409` while that upload is being
+  finished, and deletes nothing. The branding logo endpoint gains `logo_dark_url`.
+
+**New**
+
+- **Files can expire without anybody remembering to set it.** Under Settings → File retention,
+  choose how many days new files stay available. Every file staff upload then gets that expiry,
+  still editable per file. Files clients upload, and orphan files you import, are left alone.
+- **A second logo for dark mode.** Upload one under Branding and anyone using the dark theme sees it
+  instead of the main logo, on the sign-in page, the sidebar, the client portal and the public pages.
+  The Gallery themes use it too, instead of turning your logo white.
+
+**Fixed**
+
+- A client's home folder that staff moved into another folder, such as "Clients", stopped being
+  theirs, and every upload into it was refused. It is theirs again wherever it sits, and moving it
+  shows them nothing else in the folder it was moved into.
+- Importing a very large orphan file, such as 60 GB, always timed out. It now imports at once.
+- A large upload behind a proxy with a short timeout was deleted while the server was still putting
+  it together.
+- Sorting inside a folder in the file library went back to the top of the library.
+- Pages are now compressed. A page in any language but English is about five times smaller, which
+  fixes pages that hung behind some reverse proxies.
+- A file whose checksum could not be read could be marked infected without being scanned.
+- An install from source with `composer install` got an older version of the custom assets module,
+  in which any staff role allowed to create assets could write one. Only an administrator can
+  now, as release zips and images already had. *(Self-hosted)*
+
+Thanks to [@steve-hbt](https://github.com/steve-hbt), [@DDR5-man](https://github.com/DDR5-man),
+[@geropan](https://github.com/geropan), [@loberon-operations](https://github.com/loberon-operations),
+[@BakerLabsBrad](https://github.com/BakerLabsBrad), [@lumenzzz](https://github.com/lumenzzz),
+[@riegnilam](https://github.com/riegnilam), [@pantsmanuk](https://github.com/pantsmanuk) and
+[@keesfransen](https://github.com/keesfransen) for the reports.
+
+### Issues closed since 2.9.0
+
+The summary above is what changed. This is the paper trail, for anyone who wants to read the
+original report.
+
+- [#1821](https://github.com/projectsend/projectsend/issues/1821) — LDAP users
+- [#1834](https://github.com/projectsend/projectsend/issues/1834) — The docker image PHP version
+- [#1836](https://github.com/projectsend/projectsend/issues/1836) — Timeout error when importing large orphan file
+- [#1838](https://github.com/projectsend/projectsend/issues/1838) — Add option to set a default expiration date for uploaded files
+- [#1844](https://github.com/projectsend/projectsend/issues/1844) — Sorting by name inside a subfolder returns to the root directory
+- [#1845](https://github.com/projectsend/projectsend/issues/1845) — Feature request: Option for different logos (branding) depending on light or dark theme
+- [#1846](https://github.com/projectsend/projectsend/issues/1846) — Client folders lost association/permissions
+- [#1847](https://github.com/projectsend/projectsend/issues/1847) — Relocating a ClientHomeFolder from the root prevents the client from uploading
+
+## 2.9.0 — 13 November 2026
+
+Easier work with large file collections: sorting, bigger pages, selections that last across pages,
+folder uploads that keep their subfolders, and zip downloads for visitors on public pages. Plus
+fewer, better-timed notification emails and a round of security fixes.
+
+### Worth knowing before you upgrade
+
+Nothing here needs doing. These are changes you may notice, or choices you may want to make.
+
+- **"A client uploaded a file" emails now come in batches.** The addresses under admin notification
+  emails used to get one email per uploaded file, so a client uploading a folder of 200 drawings sent
+  200 of them. Now they get one email once the client has stopped uploading for two minutes, listing
+  every file, and at least one every fifteen minutes while an upload is still going. A single file
+  still sends the email you know. The batched email has its own editable template, "Admin: client
+  uploaded several files at once", under email templates.
+- **Share and comment emails now wait until the burst is over.** These were already batched, but
+  only for the first two minutes: sharing files with a client for ten minutes sent one email for the
+  first two minutes and then one per file. Now the email goes out once nothing new has arrived for
+  two minutes, and at least once every fifteen minutes during a long burst.
+- **If your queue runs on the `sync` driver,** both kinds of email still go out at once, one per
+  item, because a sync queue cannot wait.
+- **A file can be given at most 500 categories in one save.**
+
+**New**
+
+- **Sort the file lists.** Click Name, Size or Uploaded in the staff library and in My files to sort,
+  and click again to reverse. Public folders, groups and the public index get a Sort by menu in every
+  theme.
+- **Show 25, 50, 100 or 200 files a page**, in the staff library, My files and on public pages.
+- **Selections last across pages.** Ticked files stay ticked when you change page, page size or
+  sort, so files from several pages can be zipped or edited together. Shift-click ticks a range, and
+  My files gains a select-all box.
+- **Upload a whole folder, subfolders included.** Until now, dropping a folder on the upload page
+  put every file inside it into one place, and its subfolders were lost. Now the same folders are
+  created here, with each file in the right one. For example, dropping `Project_A`, which holds
+  `Drawings/Mechanical` and `Reports`, gives you those three folders with their files in them.
+
+  The upload page also has a new "browse folders" button next to "browse files". Uploading the same
+  folder again puts the files into the folders already there, so you do not get duplicates.
+
+  This works for anyone allowed to create folders, staff or clients. Someone who is not allowed can
+  still upload a folder, but its files all land in one place, as before.
+- **Let visitors download several public files as one zip.** Until now, a visitor who wanted 40 of
+  the 100 files on a public page had to download them one at a time. Now they can tick the files
+  they want, or tick them all, and download them as a single zip. This works on public folders,
+  groups and the public index page, in every theme.
+
+  It is off until you turn it on: "Let visitors download several public files as one zip", under
+  public listing settings. Think about it before you do. The zip is built on your server, so anyone
+  who has a public link can use some of your server's time and disk space. These limits keep that in
+  check:
+
+  - The largest zip allowed is the size limit from your zip download settings.
+  - All visitors' zips together may use ten times that much disk, or 10 GB if there is no size limit.
+    A zip is deleted after a day.
+  - Only a few visitor zips are built at once, and each visitor can ask for only a few a minute.
+  - If a zip holds a file with a download limit, the zip can be downloaded only once, and each file
+    in it counts as one download.
+
+**Closed holes in who can see what**
+
+- A staff member limited to some clients no longer sees how many files, subfolders and shares a
+  folder holds beyond their own clients. That covers the library, the folder details panel, the share
+  count on files and the AI assistant's answers. Messages refusing to delete, share or move a folder
+  no longer count files the person cannot see.
+- Notification emails are checked again when they are sent. A file or folder the recipient lost
+  access to while the email waited is left out, and nothing is sent if they switched that email off.
+- A request with a very long list of files or categories is refused straight away. Before, the
+  server checked every item first, so one request could keep it busy for half a minute. Clients
+  could reach one of these too.
+
+Thanks to [@lumenzzz](https://github.com/lumenzzz) for asking for the large-collection improvements.
+
+### Issues closed since 2.8.1
+
+The summary above is what changed. This is the paper trail, for anyone who wants to read the
+original report.
+
+- [#1840](https://github.com/projectsend/projectsend/issues/1840) — Improve usability for large file collections: browsing, selection, sorting, folder uploads and bulk operations
+
+## 2.8.1 — 9 November 2026
+
+A security update. It tightens who can see and change what, mostly for staff limited to some clients,
+for clients, and for AI assistant connections.
+
+### ⚠️ Important — do these yourself
+
+Everything else in this release happens on its own, and nothing here stops the upgrade.
+
+- **If you installed from the zip, run `update.sh` as root, as before.** From now on root owns the
+  program files, and the web server can write only to `storage/` and `bootstrap/cache/`. `update.sh`
+  sets this up the first time it runs. It now stops if `storage/` itself belongs to root, because it
+  can no longer tell which user is the web server. `INSTALL.md` and `UPDATE.md` show the new layout.
+- **`update.sh --yes` no longer installs a download it could not verify.** If the checksum file
+  cannot be fetched, run it without `--yes` and confirm by hand, or pass the zip with `--zip`.
+- **Check custom roles that edit settings.** The email settings are now for administrators only. A
+  role limited to assigned clients can no longer hold "Edit settings" at all, and loses it on its own.
+- **Linked sign-in providers end when a password changes.** Changing or resetting a password, or
+  converting an account between staff and client, now also disconnects Google, Microsoft and other
+  providers, as it already ended API tokens and assistant connections. People connect them again from
+  their settings. The provider staff are required to use stays connected.
+
+**Closed holes in who can see what**
+
+- The AI assistant names only the clients, files, folders and versions the person asking can see,
+  and does only what that person and their token may do.
+- An assistant connection is refused for clients once clients may no longer connect, and its
+  authorize page can no longer send people to another site.
+- A staff member limited to some clients no longer sees other clients in the activity log, the API
+  usage page, comment searches, sidebar badges, the dashboard or member forms.
+- Staff can edit, delete or grant only roles they could hand out themselves, and act only on
+  colleagues with no more clients than they have.
+- Converting an account, activating an account request and deleting a folder that holds files each
+  need their own permission now.
+- Clients can no longer make public folders, publish into them, or keep rights over a folder once
+  it is no longer shared with them.
+- Putting a file in a shared folder, or moving it out, counts as sharing or unsharing it, with the
+  same permission checks.
+- Turning on two-factor for a group of accounts, or removing someone's second factor, ends their API
+  tokens and assistant connections.
+- An invitation stops working when its sender can no longer invite.
+- A capped download is checked and counted as one step, and the preview no longer serves a capped
+  file whole.
+- The sign-in form no longer reveals which email addresses have accounts, and repeated wrong
+  passwords from one address are slowed down across all accounts.
+- On external storage, a file's type now comes from its contents, not its name. Downloads carry
+  protective headers on every web server, not only on nginx.
+- `APP_DEBUG=no` and `APP_DEBUG=off` now turn debug pages off, as they say. Only `true` or `1` turns
+  them on.
+- The virus scanner connection and external storage are for administrators only.
+
+**Fixed**
+
+- Commenting has a rate limit, and a zip request has a sensible maximum number of files.
+- Thumbnails are no longer attempted for very large files on remote storage.
+- File names lose hidden characters that could make one file type look like another.
+- The allowed file types are checked again when an upload finishes.
+
+Thanks to [@S31ZUR3](https://github.com/S31ZUR3) and [@xIllunight](https://github.com/xIllunight)
+for reporting.
+
+## 2.8.0 — 28 October 2026
+
+Connect an AI assistant to your account, require staff to sign in through your organisation's
+provider, and a large batch of security fixes.
+
+### ⚠️ Important — do these yourself
+
+Everything else in this release happens on its own, and nothing here stops the upgrade.
+
+- **Re-create API tokens that set file details.** Making a file public, its expiry date, its
+  download limit, its categories and uploading into a public folder are now abilities you tick on
+  the token. Older tokens do not have them, so those fields are quietly left as they were until the
+  token is re-created with them.
+- **Check API tokens that act on other people's files or manage staff.** A token now does only what
+  it was given, even when its owner could do more. "Edit others' files" no longer covers the owner's
+  own files, removing somebody else's comment needs "Moderate comments" on the token, and a token
+  that manages staff accounts needs the abilities those accounts' roles carry. Only a token holding
+  every ability can create or manage an administrator.
+- **Check custom email templates that used Markdown.** Lines in a notification email are now shown
+  as plain text, so links and formatting typed into a custom template appear as written.
+- **If you installed from the zip and upload very large files,** add the upload-completion block
+  from the nginx example in `INSTALL.md`. Without it, finishing a multi-gigabyte upload on slow
+  storage can time out after a minute.
+
+**New**
+
+- **Connect an AI assistant.** Staff can connect Claude, ChatGPT or another assistant to their
+  account. It can only do what that person can do, and everything it does appears in the activity
+  log. It is on by default; Settings → AI assistants turns it off for everybody at once.
+- **Require staff to sign in through one provider**, such as your Microsoft or Google organisation,
+  from Settings → Social login. Switching somebody off there then keeps them out here too. Clients
+  keep their passwords.
+- **Skip two-factor for a provider** that already asks for a second factor of its own.
+- **Select a whole page or the whole listing** on the files screen, and jump straight to a page.
+- **The Branded email theme shows your logo.**
+- *(Self-hosted)* **Register your own service providers** in `bootstrap/providers.local.php`, which
+  updates leave alone.
+
+**Closed holes in who can see what**
+
+- An API token can no longer do more than it was given, on the API or through an AI assistant.
+- A client's file editor shows and revokes only the public links that client made.
+- Names and file names in notification emails are shown as text, so nobody can plant links or
+  images in mail the site sends.
+- A prepared zip is refused once its requester can no longer see a file in it. Zips prepared before
+  this update must be prepared again.
+- Marking a file as a new version can no longer share it, or the original, with people the staff
+  member could not share with.
+- A finished upload goes into its folder only if the uploader may still put it there.
+- A staff member limited to some clients now sees and decides only their own clients' account
+  requests, selects only their own library, and no longer has the orphan file tool.
+- The first sign-in that links an existing account to a provider by email address still asks for
+  two-factor.
+- Erasing an account now also removes its API tokens.
+
+**Fixed**
+
+- Interrupted upload parts are kept, and very large files finish.
+- A rate-limited API request answers 429 with a time to retry, not a 500.
+- The virus scanner's error says what answered at the address when it is not ClamAV.
+- The dashboard, the API page and the API guide fit on a phone.
+- Third-party libraries are updated, including fixes for published security advisories.
+
+Thanks to [@nguyenvantiennani](https://github.com/nguyenvantiennani),
+[@Ratstack2](https://github.com/Ratstack2), [@auuftakt](https://github.com/auuftakt),
+[@HuzaifaDal](https://github.com/HuzaifaDal), [@Haind03](https://github.com/Haind03),
+[@echosecure](https://github.com/echosecure), [@Liam-G](https://github.com/Liam-G),
+[@einsz](https://github.com/einsz), [@BradleyIRP](https://github.com/BradleyIRP),
+[@CrawdadWarden](https://github.com/CrawdadWarden), [@BakerLabsBrad](https://github.com/BakerLabsBrad),
+[@laurensprimusz](https://github.com/laurensprimusz), [@agardiol](https://github.com/agardiol),
+[@JensS](https://github.com/JensS), [@veenone](https://github.com/veenone) and
+[@mash2k3](https://github.com/mash2k3) for reporting and fixing.
+
+### Issues closed since 2.7.1
+
+The summary above is what changed. This is the paper trail, for anyone who wants to read the
+original report.
+
+- [#1791](https://github.com/projectsend/projectsend/issues/1791) — MFA dialog is shown even when OpenID Connect already has requested a second factor
+- [#1819](https://github.com/projectsend/projectsend/issues/1819) — Branding logo does not appear v2.7.0 (zip install)
+- [#1822](https://github.com/projectsend/projectsend/issues/1822) — [docker] Critical php RCE fixes available
+- [#1824](https://github.com/projectsend/projectsend/issues/1824) — Update-safe way to register a custom email theme (local service providers)
+- [#1828](https://github.com/projectsend/projectsend/issues/1828) — [Feature Request] Require Microsoft sign-in for staff while preserving local authentication for clients
+- [#1831](https://github.com/projectsend/projectsend/issues/1831) — API: rate-limited requests return 500 instead of 429
+
 ## 2.7.1 — 22 October 2026
 
 A security update for PHP itself, and fixes for email encryption, SELinux servers, older MariaDB

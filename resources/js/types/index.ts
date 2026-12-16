@@ -5,6 +5,15 @@ import { LucideIcon } from 'lucide-react';
 export interface Auth {
     user: User;
     permissions: string[];
+    /** False when this account has no password to type here; it confirms through its connected provider instead. */
+    has_password: boolean;
+    is_administrator: boolean;
+}
+
+/** The provider an account with no password confirms through, from Reauthentication. */
+export interface ConfirmWith {
+    provider: string;
+    label: string;
 }
 
 export interface BreadcrumbItem {
@@ -52,7 +61,8 @@ export type Capability =
     | 'attribution.hide'
     | 'captcha.configure'
     | 'captcha.managed_keys'
-    | 'downloads.zip';
+    | 'downloads.zip'
+    | 'ai.connector';
 
 /**
  * A sidebar entry contributed by a package — see
@@ -118,6 +128,8 @@ export interface SharedData {
      */
     attribution: boolean;
     capabilities: Capability[];
+    /** Whether AI assistants may connect: the capability and the installation's own switch. */
+    ai_connector: boolean;
     /** Sidebar entries contributed by packages, already staff-filtered. */
     extra_nav_links: ExtraNavLink[];
     /**
@@ -202,7 +214,7 @@ export interface SharedData {
     // Shared by the (cloud-only) projectsend/cloud-modules Branding
     // module's own ServiceProvider, not by this app's own
     // HandleInertiaRequests — absent entirely on community installs.
-    branding?: { logo_url: string | null; show_site_name: boolean };
+    branding?: { logo_url: string | null; logo_dark_url: string | null; show_site_name: boolean };
     [key: string]: unknown;
 }
 

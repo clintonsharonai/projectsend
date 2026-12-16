@@ -16,6 +16,7 @@ use App\Modules\Identity\Http\Controllers\SecuritySettingsController;
 use App\Modules\Identity\Http\Controllers\SocialLoginController;
 use App\Modules\Identity\Http\Controllers\SocialLoginSettingsController;
 use App\Modules\Identity\Http\Controllers\TwoFactorEnrollmentController;
+use App\Modules\Mcp\Http\Controllers\AiAssistantSettingsController;
 use App\Modules\Notifications\Http\Controllers\NotificationPreferencesController;
 use App\Modules\Platform\Branding\Http\Controllers\BrandingController;
 use App\Modules\Platform\Http\Controllers\AboutController;
@@ -233,33 +234,68 @@ Route::middleware('auth')->group(function () {
             ->middleware('throttle:6,1,scanner-backfill')->name('system-settings.virus-scanning.scan-existing');
         Route::get('system/settings/comments', [CommentSettingsController::class, 'edit'])->name('system-settings.comments.edit');
         Route::patch('system/settings/comments', [CommentSettingsController::class, 'update'])->name('system-settings.comments.update');
-        Route::get('system/settings/email', [EmailSettingsController::class, 'edit'])->name('system-settings.email.edit');
-        Route::patch('system/settings/email', [EmailSettingsController::class, 'update'])->name('system-settings.email.update');
-        Route::post('system/settings/email/test', [EmailSettingsController::class, 'sendTest'])->name('system-settings.email.test');
-        // The OAuth mailbox behind the Microsoft 365 provider. Its own
-        // throttle buckets like every action route here; the callback is
-        // a GET because it is the provider redirecting the admin's
-        // browser back, session and all.
-        Route::post('system/settings/email/oauth/connect', [EmailOAuthController::class, 'connect'])
-            ->middleware('throttle:20,1,mail-oauth-connect')
-            ->name('system-settings.email.oauth.connect');
-        Route::get('system/settings/email/oauth/callback', [EmailOAuthController::class, 'callback'])
-            ->middleware('throttle:20,1,mail-oauth-callback')
-            ->name('system-settings.email.oauth.callback');
-        Route::delete('system/settings/email/oauth', [EmailOAuthController::class, 'disconnect'])
-            ->name('system-settings.email.oauth.disconnect');
+        // The installation's own switch for the AI connector, under the
+        // capability a hosted plan can subtract: where the plan has taken
+        // the connector away, there is nothing here to switch.
+        Route::middleware('capability:ai.connector')->group(function () {
+            Route::get('system/settings/ai-assistants', [AiAssistantSettingsController::class, 'edit'])->name('system-settings.ai-assistants.edit');
+            Route::patch('system/settings/ai-assistants', [AiAssistantSettingsController::class, 'update'])->name('system-settings.ai-assistants.update');
+        });
+        // Outgoing mail carries every password-reset link, the
+        // administrator's included. Whoever chooses the server it goes
+        // through can read them, reset that password and sign in as the
+        // administrator. So, like LDAP and social login below, it is the
+        // administrator's alone, and a change asks for the password again.
+        Route::middleware('can:administer')->group(function () {
+            Route::get('system/settings/email', [EmailSettingsController::class, 'edit'])->name('system-settings.email.edit');
+            Route::patch('system/settings/email', [EmailSettingsController::class, 'update'])
+                ->middleware('password.confirm')
+                ->name('system-settings.email.update');
+            Route::post('system/settings/email/test', [EmailSettingsController::class, 'sendTest'])->name('system-settings.email.test');
+            // The OAuth mailbox behind the Microsoft 365 provider. Its own
+            // throttle buckets like every action route here; the callback is
+            // a GET because it is the provider redirecting the admin's
+            // browser back, session and all. The password is asked when the
+            // connection starts, not on the way back.
+            Route::post('system/settings/email/oauth/connect', [EmailOAuthController::class, 'connect'])
+                ->middleware(['password.confirm', 'throttle:20,1,mail-oauth-connect'])
+                ->name('system-settings.email.oauth.connect');
+            Route::get('system/settings/email/oauth/callback', [EmailOAuthController::class, 'callback'])
+                ->middleware('throttle:20,1,mail-oauth-callback')
+                ->name('system-settings.email.oauth.callback');
+            Route::delete('system/settings/email/oauth', [EmailOAuthController::class, 'disconnect'])
+                ->name('system-settings.email.oauth.disconnect');
+        });
         // Deliberately outside any capability: group. LDAP is an
         // administrator's setting, available in every edition, not an
         // edition difference.
-        Route::get('system/settings/ldap', [LdapSettingsController::class, 'edit'])->name('system-settings.ldap.edit');
-        Route::patch('system/settings/ldap', [LdapSettingsController::class, 'update'])->name('system-settings.ldap.update');
-        Route::post('system/settings/ldap/test', [LdapSettingsController::class, 'test'])->name('system-settings.ldap.test');
+        //
+        // LDAP and social login decide who may sign in as whom: a directory
+        // or a provider somebody runs answers "yes, this is them" for any
+        // address they like, and an account is linked or matched on that
+        // answer. So they are the administrator's alone (`can:administer`),
+        // not every holder of edit_settings, and a change asks for the
+        // password again. A custom role with edit_settings could otherwise
+        // sign in as the administrator with their two-factor skipped.
+        Route::middleware('can:administer')->group(function () {
+            Route::get('system/settings/ldap', [LdapSettingsController::class, 'edit'])->name('system-settings.ldap.edit');
+            Route::middleware('password.confirm')->group(function () {
+                Route::patch('system/settings/ldap', [LdapSettingsController::class, 'update'])->name('system-settings.ldap.update');
+                Route::post('system/settings/ldap/test', [LdapSettingsController::class, 'test'])->name('system-settings.ldap.test');
+            });
 
-        // Outside any capability: group for the same reason as LDAP above.
-        Route::get('system/settings/social-login', [SocialLoginSettingsController::class, 'edit'])
-            ->name('system-settings.social-login.edit');
-        Route::patch('system/settings/social-login/{provider}', [SocialLoginSettingsController::class, 'update'])
-            ->name('system-settings.social-login.update');
+            // Outside any capability: group for the same reason as LDAP above.
+            Route::get('system/settings/social-login', [SocialLoginSettingsController::class, 'edit'])
+                ->name('system-settings.social-login.edit');
+            Route::patch('system/settings/social-login/{provider}', [SocialLoginSettingsController::class, 'update'])
+                ->middleware('password.confirm')
+                ->name('system-settings.social-login.update');
+            // Its own path: under social-login/ it would be read as {provider}.
+            // password.confirm, because it decides how every staff member signs in.
+            Route::patch('system/settings/staff-sign-in', [SocialLoginSettingsController::class, 'updateStaffSignIn'])
+                ->middleware('password.confirm')
+                ->name('system-settings.staff-sign-in.update');
+        });
 
         // Unlike LDAP and social login above, this one does get a
         // capability: group — present in both editions, so a self-hosted
@@ -301,10 +337,18 @@ Route::middleware('auth')->group(function () {
         // — unlike email settings, there's no capability-independent
         // sub-field to keep serving in Cloud, so the whole surface is
         // gated at the route level instead of per-field in the controller.
-        Route::middleware('capability:storage.configure')->group(function () {
+        //
+        // And the administrator's alone, with the password asked again
+        // before anything changes, like the mail screen: whoever chooses
+        // the bucket receives every file uploaded after that, from
+        // everybody, and the test dials whatever endpoint it is given.
+        // edit_settings is not the administrator.
+        Route::middleware(['capability:storage.configure', 'can:administer'])->group(function () {
             Route::get('system/settings/storage', [ExternalStorageSettingsController::class, 'edit'])->name('system-settings.storage.edit');
-            Route::patch('system/settings/storage', [ExternalStorageSettingsController::class, 'update'])->name('system-settings.storage.update');
-            Route::post('system/settings/storage/test', [ExternalStorageSettingsController::class, 'testConnection'])->name('system-settings.storage.test');
+            Route::patch('system/settings/storage', [ExternalStorageSettingsController::class, 'update'])
+                ->middleware('password.confirm')->name('system-settings.storage.update');
+            Route::post('system/settings/storage/test', [ExternalStorageSettingsController::class, 'testConnection'])
+                ->middleware('password.confirm')->name('system-settings.storage.test');
         });
 
         // Both editions since 2026-08-28, and gated all-or-nothing like
@@ -320,6 +364,12 @@ Route::middleware('auth')->group(function () {
             Route::patch('system/settings/branding/site-name', [BrandingController::class, 'updateSiteName'])->name('branding.site-name.update');
             Route::patch('system/settings/branding/logo/crop', [BrandingController::class, 'cropLogo'])->name('branding.logo.crop');
             Route::delete('system/settings/branding/logo/crop', [BrandingController::class, 'restoreLogo'])->name('branding.logo.restore');
+            // The logo shown in the dark theme (#1845): the same four
+            // actions, told which logo by the `variant` default.
+            Route::post('system/settings/branding/logo-dark', [BrandingController::class, 'store'])->defaults('variant', 'dark')->name('branding.logo-dark.store');
+            Route::delete('system/settings/branding/logo-dark', [BrandingController::class, 'destroy'])->defaults('variant', 'dark')->name('branding.logo-dark.destroy');
+            Route::patch('system/settings/branding/logo-dark/crop', [BrandingController::class, 'cropLogo'])->defaults('variant', 'dark')->name('branding.logo-dark.crop');
+            Route::delete('system/settings/branding/logo-dark/crop', [BrandingController::class, 'restoreLogo'])->defaults('variant', 'dark')->name('branding.logo-dark.restore');
 
             // POST rather than PATCH: the form carries a file, so it is
             // multipart, and PHP only populates $_FILES for POST.

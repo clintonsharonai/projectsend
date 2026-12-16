@@ -233,6 +233,14 @@
                                             "integer",
                                             "null"
                                         ]
+                                    },
+                                    "relative_path": {
+                                        "type": [
+                                            "string",
+                                            "null"
+                                        ],
+                                        "description": "The file's path inside a folder uploaded whole, such as\n\"Project_A/Drawings/plan.pdf\". Each folder in it is found, or\ncreated, inside folder_id, and the file goes in the last one.\nCreating a folder needs permission to create folders. Ignored\ntogether with previous_file_id.",
+                                        "maxLength": 4096
                                     }
                                 },
                                 "required": [
@@ -463,6 +471,25 @@
                             }
                         }
                     },
+                    "400": {
+                        "description": "An error",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "message": {
+                                            "type": "string",
+                                            "description": "Error overview."
+                                        }
+                                    },
+                                    "required": [
+                                        "message"
+                                    ]
+                                }
+                            }
+                        }
+                    },
                     "404": {
                         "$ref": "#/components/responses/ModelNotFoundException"
                     },
@@ -593,6 +620,25 @@
                 "responses": {
                     "204": {
                         "description": "No content"
+                    },
+                    "409": {
+                        "description": "",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "message": {
+                                            "type": "string",
+                                            "const": "This upload is already being finalised."
+                                        }
+                                    },
+                                    "required": [
+                                        "message"
+                                    ]
+                                }
+                            }
+                        }
                     },
                     "404": {
                         "$ref": "#/components/responses/ModelNotFoundException"
@@ -4620,7 +4666,8 @@
                                 "type": [
                                     "integer",
                                     "null"
-                                ]
+                                ],
+                                "description": "A client the caller may not be told about is \"A client\",\nwith no id."
                             },
                             "name": {
                                 "type": "string"
@@ -4806,7 +4853,7 @@
                             "integer",
                             "null"
                         ],
-                        "description": "The oldest file in this version chain \u2014 the one whose\nrecipients govern the whole chain. Null when this file is not\na revision."
+                        "description": "The oldest file in this version chain \u2014 the one whose\nrecipients govern the whole chain. Null when this file is not\na revision, or when that file is one the caller cannot see."
                     },
                     "previous_version": {
                         "type": [
@@ -4851,7 +4898,7 @@
                             "object",
                             "null"
                         ],
-                        "description": "GET /folders/{id} has the rest, its place in the tree included.",
+                        "description": "GET /folders/{id} has the rest, its place in the tree included.\nNull when the file sits in a folder the caller cannot reach.",
                         "properties": {
                             "id": {
                                 "type": "integer"

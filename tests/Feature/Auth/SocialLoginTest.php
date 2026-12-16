@@ -17,6 +17,7 @@ use App\Modules\Identity\Social\SocialSettings;
 use App\Modules\Identity\TwoFactor\TwoFactorService;
 use App\Modules\Platform\Settings\Setting;
 use App\Modules\Platform\Settings\Settings;
+use Illuminate\Support\Facades\Password;
 use Illuminate\Testing\TestResponse;
 use Inertia\Testing\AssertableInertia;
 use Tests\Support\FakeSocialGateway;
@@ -34,6 +35,7 @@ function socialSettings(
     bool $autoProvision = false,
     bool $autoApprove = false,
     ?string $allowedDomains = null,
+    bool $skipTwoFactor = false,
 ): SocialSettings {
     $settings = SocialSettings::for($provider);
 
@@ -48,6 +50,7 @@ function socialSettings(
         'allowed_domains' => $allowedDomains,
         'auto_provision' => $autoProvision,
         'auto_approve' => $autoApprove,
+        'skip_two_factor' => $skipTwoFactor,
     ])->save();
 
     return $settings;
@@ -375,6 +378,134 @@ test('two-factor still challenges a provider sign-in', function () {
         ->and(session('two_factor.login_id'))->toBe($client->id);
 });
 
+/**
+ * An account with a linked provider account, with two-factor enabled unless
+ * said otherwise. `$skipsTwoFactor` is the provider's own setting: whether
+ * it stands in for ProjectSend's second factor.
+ */
+function clientWithProvider(
+    bool $skipsTwoFactor = true,
+    SocialProvider $provider = SocialProvider::Google,
+    bool $enrolled = true,
+): User {
+    socialSettings($provider, skipTwoFactor: $skipsTwoFactor);
+
+    $client = User::factory()->client()->create(['email' => 'client@example.test']);
+
+    if ($enrolled) {
+        $client->forceFill([
+            'two_factor_secret' => app(TwoFactorService::class)->generateSecret(),
+            'two_factor_confirmed_at' => now(),
+        ])->save();
+    }
+
+    SocialAccount::query()->create([
+        'user_id' => $client->id,
+        'provider' => $provider->value,
+        'provider_user_id' => 'subject-1',
+        'email' => 'client@example.test',
+    ]);
+    fakeProvider(identity(email: 'client@example.test', provider: $provider));
+
+    return $client;
+}
+
+test('a provider sign-in skips two-factor when that provider is set to', function () {
+    $client = clientWithProvider();
+
+    signInWith()->assertRedirect(route('dashboard'));
+
+    expect(auth()->id())->toBe($client->id)
+        ->and(session('two_factor.login_id'))->toBeNull();
+});
+
+test('a provider sign-in is still challenged when that provider is not set to skip', function () {
+    clientWithProvider(skipsTwoFactor: false);
+
+    signInWith()->assertRedirect(route('two-factor.challenge'));
+
+    expect(auth()->check())->toBeFalse();
+});
+
+test('a password sign-in is still challenged when a provider skips two-factor', function () {
+    $client = clientWithProvider();
+
+    $this->post('/login', ['email' => $client->email, 'password' => 'password'])
+        ->assertRedirect(route('two-factor.challenge'));
+
+    expect(auth()->check())->toBeFalse()
+        ->and(session('two_factor.login_id'))->toBe($client->id);
+});
+
+test('skipping two-factor for one provider does not skip it for another', function () {
+    socialSettings(SocialProvider::Google, skipTwoFactor: true);
+    clientWithProvider(skipsTwoFactor: false, provider: SocialProvider::Github);
+
+    signInWith(SocialProvider::Github)->assertRedirect(route('two-factor.challenge'));
+
+    expect(auth()->check())->toBeFalse();
+});
+
+test('a provider session is not made to enrol, a password session still is', function () {
+    app(Settings::class)->set(Setting::TwoFactorEnforcement, 'all');
+    $client = clientWithProvider(enrolled: false);
+
+    signInWith();
+    $this->get('/dashboard')->assertOk();
+
+    $this->post('/logout');
+
+    $this->post('/login', ['email' => $client->email, 'password' => 'password'])->assertRedirect();
+    $this->get('/dashboard')->assertRedirect(route('two-factor.show'));
+});
+
+test('a provider session is made to enrol when its provider is not set to skip', function () {
+    app(Settings::class)->set(Setting::TwoFactorEnforcement, 'all');
+    clientWithProvider(skipsTwoFactor: false, enrolled: false);
+
+    signInWith();
+
+    $this->get('/dashboard')->assertRedirect(route('two-factor.show'));
+});
+
+test('turning the choice off applies to a provider session that is already open', function () {
+    app(Settings::class)->set(Setting::TwoFactorEnforcement, 'all');
+    clientWithProvider(enrolled: false);
+
+    signInWith();
+    $this->get('/dashboard')->assertOk();
+
+    SocialSettings::for(SocialProvider::Google)->forceFill(['skip_two_factor' => false])->save();
+
+    $this->get('/dashboard')->assertRedirect(route('two-factor.show'));
+});
+
+test('switching the provider off applies to a provider session that is already open', function () {
+    app(Settings::class)->set(Setting::TwoFactorEnforcement, 'all');
+    clientWithProvider(enrolled: false);
+
+    signInWith();
+    $this->get('/dashboard')->assertOk();
+
+    SocialSettings::for(SocialProvider::Google)->forceFill(['enabled' => false])->save();
+
+    $this->get('/dashboard')->assertRedirect(route('two-factor.show'));
+});
+
+test('the exemption does not outlive the sign-in it was granted for', function () {
+    $client = clientWithProvider();
+
+    signInWith();
+    expect(session('two_factor.provider_session'))->toBe('google');
+
+    // Signed out without the session being invalidated, as an expiry or a
+    // deactivation does, then back in with a password.
+    auth()->logout();
+    $this->post('/login', ['email' => $client->email, 'password' => 'password']);
+
+    expect(session('two_factor.provider_session'))->toBeNull();
+});
+
 /*
 |--------------------------------------------------------------------------
 | The callback is not an open door
@@ -498,4 +629,56 @@ test('a provider sign-in lands on the account\'s start page, like a password sig
     fakeProvider(identity(email: 'client@example.test', verified: true));
 
     signInWith()->assertRedirect('/my-files');
+});
+
+test('the first sign-in that links an account by its address is still challenged', function () {
+    // Matching by email is what the second factor stands behind: the
+    // provider vouches for an address, not for this account (2026-10-28
+    // scan). Once linked, the provider's own sign-in can stand in for it.
+    socialSettings(skipTwoFactor: true);
+    $client = User::factory()->client()->create(['email' => 'client@example.test']);
+    $client->forceFill([
+        'two_factor_secret' => app(TwoFactorService::class)->generateSecret(),
+        'two_factor_confirmed_at' => now(),
+    ])->save();
+    fakeProvider(identity(email: 'client@example.test'));
+
+    signInWith()->assertRedirect(route('two-factor.challenge'));
+
+    expect(auth()->check())->toBeFalse()
+        ->and(SocialAccount::query()->where('user_id', $client->id)->exists())->toBeTrue();
+});
+
+/*
+ * Anybody can register, or change their own email, to an address they do
+ * not own, and wait. When the address's real owner then signed in through
+ * a provider that verified it, they were linked into the waiting account,
+ * whose password the other person still knew.
+ */
+test('a verified address is not linked into an account whose own address was never proven', function () {
+    socialSettings();
+    $waiting = User::factory()->client()->create(['email' => 'victim@example.test', 'email_verified_at' => null]);
+    fakeProvider(identity('victim@example.test', subject: 'victim-google'));
+
+    signInWith();
+
+    $this->assertGuest();
+    expect(SocialAccount::query()->where('user_id', $waiting->id)->exists())->toBeFalse();
+});
+
+test('a reset password proves the address, after which a provider links to it', function () {
+    socialSettings();
+    $client = User::factory()->client()->create(['email' => 'mine@example.test', 'email_verified_at' => null]);
+    $token = Password::broker()->createToken($client);
+
+    $this->post('/reset-password', ['token' => $token, 'email' => 'mine@example.test', 'password' => 'a-new-password-1234', 'password_confirmation' => 'a-new-password-1234']);
+    app('auth')->forgetGuards();
+    $this->flushSession();
+
+    expect($client->refresh()->email_verified_at)->not->toBeNull();
+
+    fakeProvider(identity('mine@example.test', subject: 'mine-google'));
+    signInWith()->assertRedirect(route('dashboard'));
+
+    expect(auth()->id())->toBe($client->id);
 });

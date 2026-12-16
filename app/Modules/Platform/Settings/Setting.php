@@ -201,6 +201,13 @@ enum Setting: string
     case ExpiredFilesAutoDeleteEnabled = 'expired_files_auto_delete_enabled';
     case ExpiredFilesDeleteAfterDays = 'expired_files_delete_after_days';
 
+    // How many days a file staff upload stays available before it expires,
+    // set when the file is stored; 0 means it never does. Editable per file
+    // afterwards like any expiry. Not applied to client uploads or orphan
+    // imports — see StoreUploadedFile. Consumed by
+    // FileRetentionSettingsController and StoreUploadedFile.
+    case DefaultFileExpiryDays = 'default_file_expiry_days';
+
     // Whether PurgeOrphanFilesCommand's daily run actually deletes
     // anything (off by default) and how many days after an orphan is
     // first found it waits before doing so. Hardcoded off — regardless
@@ -248,6 +255,13 @@ enum Setting: string
     // it over. v1 parity: public_listing_enable_preview. See
     // PublicGroupsController::preview.
     case PublicListingPreviewEnabled = 'public_listing_preview_enabled';
+
+    // Whether visitors on a public folder, group or the public index may
+    // tick files and download them together as one zip (#1840). Off by
+    // default: a zip build holds a worker and disk space, and anybody at
+    // all can ask for one, so it is an installation's decision to offer.
+    // Needs Capability::ZipDownloads as well. See PublicZipDownloadsController.
+    case PublicZipDownloadsEnabled = 'public_zip_downloads_enabled';
 
     // The configurable base URL segment for the public listing (e.g.
     // "public" -> /public, /public/{group-slug}). Consumed by
@@ -399,6 +413,19 @@ enum Setting: string
     case CaptchaOnPasswordReset = 'captcha_on_password_reset';
     case CaptchaOnPublicComments = 'captcha_on_public_comments';
 
+    // Whether AI assistants may connect at all: /mcp, its authorization
+    // server and its discovery documents. The installation's own switch,
+    // under Capability::AiConnector, which is the edition's and the
+    // platform's. On by default, because the connector only ever acts
+    // with the person's own permissions; an administrator who wants no
+    // assistants anywhere near the site turns it off here.
+    case AiConnectorEnabled = 'ai_connector_enabled';
+
+    // The one sign-in provider staff must use, as a SocialProvider value,
+    // or '' for "passwords too". Read through StaffSignInPolicy, which
+    // only enforces it while that provider is switched on and configured.
+    case StaffSignInProvider = 'staff_sign_in_provider';
+
     public function type(): SettingType
     {
         return match ($this) {
@@ -432,7 +459,8 @@ enum Setting: string
             self::CaptchaKeySource,
             self::AccountErasureContentAction,
             self::AccountSelfDeleteFiles,
-            self::AccountSelfDeleteScope => SettingType::String,
+            self::AccountSelfDeleteScope,
+            self::StaffSignInProvider => SettingType::String,
 
             self::ClientsCanRegister,
             self::ClientsAutoApprove,
@@ -442,6 +470,7 @@ enum Setting: string
             self::PublicListingEnabled,
             self::ClientsCanPreviewFiles,
             self::PublicListingPreviewEnabled,
+            self::PublicZipDownloadsEnabled,
             self::CheckForUpdates,
             self::FetchNews,
             self::ExpiredFilesAutoDeleteEnabled,
@@ -454,6 +483,7 @@ enum Setting: string
             self::CaptchaOnPublicComments,
             self::PasswordRejectBreached,
             self::VirusScanningEnabled,
+            self::AiConnectorEnabled,
             self::GettingStartedPending => SettingType::Boolean,
 
             self::ClientsAutoGroup,
@@ -468,6 +498,7 @@ enum Setting: string
             self::FailedJobRetentionDays,
             self::NotificationRetentionDays,
             self::ExpiredFilesDeleteAfterDays,
+            self::DefaultFileExpiryDays,
             self::CommentsEditWindowMinutes,
             self::OrphanFilesDeleteAfterDays,
             self::VirusScanMaxSizeMb,
@@ -510,6 +541,7 @@ enum Setting: string
             self::EmailNotificationsEnabled,
             self::DiscourageSearchIndexing,
             self::PublicListingEnabled,
+            self::PublicZipDownloadsEnabled,
             self::ExpiredFilesAutoDeleteEnabled,
             self::PublicCommentsEnabled,
             // Off until somebody points it at a scanner, or a managed
@@ -535,7 +567,8 @@ enum Setting: string
             self::CaptchaOnLogin,
             self::CaptchaOnRegistration,
             self::CaptchaOnPasswordReset,
-            self::CaptchaOnPublicComments => true,
+            self::CaptchaOnPublicComments,
+            self::AiConnectorEnabled => true,
 
             self::ClientsAutoGroup => 0,
             self::ClientsMembershipDenyCooldownDays => 30,
@@ -549,6 +582,9 @@ enum Setting: string
             self::FailedJobRetentionDays => 30,
             self::NotificationRetentionDays => 90,
             self::ExpiredFilesDeleteAfterDays => 30,
+            // Never, so an upgrade changes nothing about files nobody
+            // decided should expire.
+            self::DefaultFileExpiryDays => 0,
             self::OrphanFilesDeleteAfterDays => 30,
             self::CommentsEditWindowMinutes => 15,
 
@@ -585,6 +621,7 @@ enum Setting: string
             // upgrade changes nothing about when files are deleted.
             self::AccountSelfDeleteFiles => 'after_grace_period',
             self::AccountSelfDeleteScope => 'any',
+            self::StaffSignInProvider => '',
             // Commenting is on for every file out of the box, but only
             // between people who are logged in: reaching the public
             // requires PublicCommentsEnabled, which is off by default.

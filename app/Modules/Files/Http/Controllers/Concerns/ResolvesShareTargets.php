@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Modules\Files\Http\Controllers\Concerns;
 
 use App\Models\User;
+use App\Modules\Files\Access\StaffLibraryScope;
+use App\Modules\Files\Access\ViewableFileScope;
 use App\Modules\Files\Models\File;
 use App\Modules\Groups\Models\Group;
 use Illuminate\Http\Request;
@@ -41,6 +43,8 @@ trait ResolvesShareTargets
             'id' => ['required', 'integer'],
         ]);
 
+        $this->guardRosterFirst($request->user(), $validated['type'], (int) $validated['id']);
+
         [$assignable, $targetName] = $this->resolveTarget($validated['type'], (int) $validated['id'], $rejection);
         $this->guardAssignable($request->user(), $assignable);
 
@@ -57,13 +61,16 @@ trait ResolvesShareTargets
      * root is a bigger act than the caller asked for, since it reaches every
      * other revision in the chain too. The message names the file to go to.
      */
-    private function guardFileOwnsItsSharing(File $file): void
+    private function guardFileOwnsItsSharing(File $file, ?User $viewer): void
     {
         if (! $file->isRevision()) {
             return;
         }
 
-        $root = File::query()->find($file->sharingOwnerId());
+        // Named only when the viewer can see it: a revision can sit in a
+        // client-scoped staff member's library while its original does
+        // not, and the refusal was telling them what it was called.
+        $root = $viewer === null ? null : app(ViewableFileScope::class)->for($viewer)->whereKey($file->sharingOwnerId())->first();
 
         throw ValidationException::withMessages([
             'id' => $root === null
@@ -112,6 +119,28 @@ trait ResolvesShareTargets
             : $this->scope->canAssignClient($user, $assignable);
 
         if (! $allowed) {
+            throw ValidationException::withMessages(['id' => __('You can only share with the clients assigned to you.')]);
+        }
+    }
+
+    /**
+     * For a client-scoped staff member, the roster is asked before the id
+     * is looked up. The other way round, an id that was nobody (or a staff
+     * account) got "can only be assigned to clients or groups" and an
+     * off-roster client got "only the clients assigned to you", so two
+     * messages sorted every id on the installation into clients and the
+     * rest. Now anything off the roster gets the one answer.
+     */
+    private function guardRosterFirst(?User $user, string $type, int $id): void
+    {
+        if ($user === null) {
+            return;
+        }
+
+        $library = app(StaffLibraryScope::class);
+        $reach = $type === 'group' ? $library->assignableGroupIds($user) : $library->assignableClientIds($user);
+
+        if ($reach !== null && ! in_array($id, $reach, true)) {
             throw ValidationException::withMessages(['id' => __('You can only share with the clients assigned to you.')]);
         }
     }

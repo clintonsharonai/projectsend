@@ -8,12 +8,15 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLog;
+use App\Modules\Audit\ActivityLogScope;
 use App\Modules\Audit\ActivityPresenter;
 use App\Modules\Audit\DownloadPresenter;
 use App\Modules\Comments\CommentingRules;
 use App\Modules\Files\Access\ClientIdentityScope;
 use App\Modules\Files\Access\DownloadAllowance;
 use App\Modules\Files\Access\ShareTargets;
+use App\Modules\Files\Access\StaffLibraryScope;
+use App\Modules\Files\Access\ViewableFileScope;
 use App\Modules\Files\DownloadLimitScope;
 use App\Modules\Files\Models\Category;
 use App\Modules\Files\Models\File;
@@ -85,6 +88,10 @@ class FileDetailsController extends Controller
         private readonly FileVersionLinks $versionLinks,
         private readonly DownloadAllowance $allowance,
         private readonly TimezoneRegistry $timezones,
+        // Seeing a file is not being told everybody who touched it: a file
+        // in a scoped library can reach a client off the roster too, and
+        // every log read here names them unless redact() says otherwise.
+        private readonly ActivityLogScope $logScope,
     ) {}
 
     public function show(Request $request, File $file): JsonResponse
@@ -106,7 +113,13 @@ class FileDetailsController extends Controller
             // be told about, which reads the same as an uploader whose
             // account has since been deleted.
             'uploader' => $this->identity->nameOf($viewer, $file->uploader),
-            'folder' => $file->folder?->only('id', 'name'),
+            // A file can be in this library (assigned to one of the
+            // viewer's clients) while the folder it sits in is not, and a
+            // folder name says plenty — a client's home folder is named
+            // after the client. So only a folder the viewer can reach.
+            'folder' => $file->folder !== null && app(StaffLibraryScope::class)->allowsFolder($viewer, $file->folder)
+                ? $file->folder->only('id', 'name')
+                : null,
             'categories' => $file->categories()->orderBy('name')->get()
                 ->map(fn (Category $category): array => ['id' => $category->id, 'name' => $category->name, 'color' => $category->color])
                 ->values(),
@@ -146,8 +159,9 @@ class FileDetailsController extends Controller
             // does that), so this names who really has the file. The panel
             // says where those recipients are set.
             'shares' => $this->shareTargets->assignedFor($file, $viewer),
+            // Only an original this viewer can see is named.
             'sharing_root' => $file->isRevision()
-                ? File::query()->find($file->sharingOwnerId())?->only('id', 'name')
+                ? app(ViewableFileScope::class)->for($viewer)->whereKey($file->sharingOwnerId())->first()?->only('id', 'name')
                 : null,
             // Read-only here: creating/revoking a public link is edited
             // from the file's own edit page, not this info panel.
@@ -178,6 +192,7 @@ class FileDetailsController extends Controller
         $entries = $query
             ->orderByDesc('created_at')->orderByDesc('id')
             ->limit(20)->get()
+            ->map(fn (ActivityLog $entry): ActivityLog => $this->logScope->redact($viewer, $entry))
             ->map(fn (ActivityLog $entry): array => $this->presenter->present($entry));
 
         return response()->json(['entries' => $entries, 'total' => $total]);
@@ -206,6 +221,7 @@ class FileDetailsController extends Controller
             ->whereIn('action', [...self::DOWNLOAD_ACTIONS, ...self::PREVIEW_ACTIONS])
             ->orderByDesc('created_at')->orderByDesc('id')
             ->limit(20)->get()
+            ->map(fn (ActivityLog $entry): ActivityLog => $this->logScope->redact($viewer, $entry))
             ->map(fn (ActivityLog $entry): array => [
                 // The sentence the presenter builds already says which of
                 // the two this was ("Downloaded the file …"), so nothing
@@ -295,7 +311,8 @@ class FileDetailsController extends Controller
             ->orderByDesc('created_at')
             ->orderByDesc('id')
             ->limit(self::DOWNLOADS_SUMMARY_LIMIT)
-            ->get();
+            ->get()
+            ->map(fn (ActivityLog $entry): ActivityLog => $this->logScope->redact($viewer, $entry));
 
         $downloaders = $entries
             ->groupBy(function (ActivityLog $entry): string {
@@ -348,7 +365,7 @@ class FileDetailsController extends Controller
             ->withQueryString();
 
         return Inertia::render('activity/downloads', [
-            'entries' => $entries->getCollection()->map(fn (ActivityLog $entry): array => $this->downloadPresenter->present($entry))->all(),
+            'entries' => $entries->getCollection()->map(fn (ActivityLog $entry): array => $this->downloadPresenter->present($this->logScope->redact($viewer, $entry)))->all(),
             'pagination' => [
                 'page' => $entries->currentPage(),
                 'last_page' => $entries->lastPage(),
@@ -367,12 +384,15 @@ class FileDetailsController extends Controller
         assert($viewer !== null);
         Gate::forUser($viewer)->authorize('view', $folder);
 
+        // Only what this viewer may see, as on the folder's library row.
+        $folder->loadCount(app(StaffLibraryScope::class)->folderCounts($viewer));
+
         return response()->json([
             'type' => 'folder',
             'id' => $folder->id,
             'name' => $folder->name,
-            'files_count' => $folder->files()->count(),
-            'children_count' => $folder->children()->count(),
+            'files_count' => (int) $folder->files_count,
+            'children_count' => (int) $folder->children_count,
             'creator' => $this->identity->nameOf($viewer, $folder->creator),
             'created_at' => $folder->created_at?->toIso8601String(),
             'open_url' => route('files.index', ['folder' => $folder->id], false),
@@ -402,6 +422,7 @@ class FileDetailsController extends Controller
         $entries = $query
             ->orderByDesc('created_at')->orderByDesc('id')
             ->limit(20)->get()
+            ->map(fn (ActivityLog $entry): ActivityLog => $this->logScope->redact($viewer, $entry))
             ->map(fn (ActivityLog $entry): array => $this->presenter->present($entry));
 
         return response()->json(['entries' => $entries, 'total' => $total]);
@@ -452,7 +473,7 @@ class FileDetailsController extends Controller
 
         return Inertia::render('activity/subject', [
             'entries' => $entries->getCollection()
-                ->map(fn (ActivityLog $entry): array => $this->presenter->present($entry))
+                ->map(fn (ActivityLog $entry): array => $this->presenter->present($this->logScope->redact($viewer, $entry)))
                 ->all(),
             'pagination' => [
                 'page' => $entries->currentPage(),
@@ -579,7 +600,7 @@ class FileDetailsController extends Controller
             // the main log: an account deleted since is still findable by
             // the name it acted under, which is the whole point of the
             // snapshot.
-            ->when($filters['actor'], fn (Builder $query, string $actor) => $query->where('actor_name', 'like', "%{$actor}%"))
+            ->when($filters['actor'], fn (Builder $query, string $actor) => $this->logScope->whereActorNameLike($query, $viewer, $actor))
             // The reader's own calendar day, not the UTC one — see LocalDay.
             ->when(
                 $filters['from'] !== null ? LocalDay::start($filters['from'], $timezone) : null,

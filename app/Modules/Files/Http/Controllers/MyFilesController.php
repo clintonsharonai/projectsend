@@ -32,6 +32,7 @@ use App\Modules\Platform\Settings\Setting;
 use App\Modules\Platform\Settings\Settings;
 use App\Modules\Platform\Theming\PublicThemeRegistry;
 use App\Support\ConcatenatedPagination;
+use App\Support\ListSize;
 use App\Support\Pagination;
 use App\Support\Rules;
 use Illuminate\Database\Eloquent\Builder;
@@ -58,14 +59,6 @@ use Inertia\Response;
  */
 class MyFilesController extends Controller
 {
-    /**
-     * Folders and files share one page window — see FoldersController's
-     * equivalent constant/docblock for why (folders were previously
-     * fetched fully unbounded and repeated identically on every file
-     * page; this is the client-portal twin of that same fix).
-     */
-    private const PER_PAGE = 25;
-
     public function __construct(
         private readonly Settings $settings,
         private readonly ClientStorageUsage $storageUsage,
@@ -135,7 +128,7 @@ class MyFilesController extends Controller
             // context in the portal rows.
             $current = null;
             $folders = $searching
-                ? Folder::query()->visibleToClient($client)->where('name', 'like', "%{$search}%")->orderBy('name')
+                ? Folder::query()->visibleToClient($client)->where('name', 'like', "%{$search}%")
                 : Folder::query()->whereRaw('1 = 0');
 
             $filesQuery = File::query()->visibleToClient($client)
@@ -178,13 +171,11 @@ class MyFilesController extends Controller
                                 $outer->where('id', '!=', $homeId);
                             }
                         });
-                    })
-                    ->orderBy('name');
+                    });
             } else {
                 $folders = Folder::query()
                     ->whereIn('id', $visibleIds)
-                    ->where('parent_id', $current->id)
-                    ->orderBy('name');
+                    ->where('parent_id', $current->id);
             }
 
             // Files: inside a folder, that folder's files; at root, only
@@ -221,7 +212,16 @@ class MyFilesController extends Controller
         // a feature nobody here has turned on.
         $files = $this->allowance->withCounts($filesQuery, $client)
             ->with('categories', 'folder')
-            ->orderBy($column, $direction);
+            ->orderBy($filesQuery->qualifyColumn($column), $direction)
+            // Rows with the same name, size or date need one fixed order,
+            // or paging shows some twice and skips others.
+            ->orderBy($filesQuery->qualifyColumn('id'), $direction);
+        // Folders have no size or date, so they stay A to Z unless the
+        // list is sorted by name, when they follow its direction.
+        $folders
+            ->orderBy($folders->qualifyColumn('name'), $sort === 'name' ? $direction : 'asc')
+            ->orderBy($folders->qualifyColumn('id'));
+        $perPage = Pagination::perPage($request);
 
         $page = Paginator::resolveCurrentPage();
 
@@ -236,7 +236,7 @@ class MyFilesController extends Controller
         $sliced = ConcatenatedPagination::slice(
             $sequences,
             $page,
-            self::PER_PAGE,
+            $perPage,
             ['path' => $request->url(), 'query' => $request->query()],
         );
 
@@ -248,6 +248,7 @@ class MyFilesController extends Controller
                 'owner' => $owner,
                 'sort' => $sort !== 'date' ? $sort : null,
                 'direction' => $direction !== 'desc' ? $direction : null,
+                'per_page' => Pagination::perPageParam($perPage),
                 'page' => Pagination::redirectPage($sliced['paginator']),
             ]));
         }
@@ -345,7 +346,7 @@ class MyFilesController extends Controller
                 // an expired file.
                 'download_limit' => $this->allowance->summaryFor($file, $client),
             ])->values()->all(),
-            'pagination' => Pagination::meta($sliced['paginator']),
+            'pagination' => Pagination::meta($sliced['paginator'], choosablePerPage: true),
             'search' => $search,
             'searching' => $flat,
             'category' => $categoryId,
@@ -455,7 +456,11 @@ class MyFilesController extends Controller
             // one — the same shape the staff screen uses. A file marked
             // public used to say "anyone with the link can open it" and
             // then show no link at all.
-            'share_links' => $file->shareLinks()->orderByDesc('created_at')->get()
+            // Only the links this client made: a staff link on their own
+            // upload is still the staff member's to hand out, the same rule
+            // ClientShareLinks applies to the portal list
+            // (GHSA-g9g5-qxp7-f7v2).
+            'share_links' => $file->shareLinks()->where('created_by', $client->id)->orderByDesc('created_at')->get()
                 ->map(fn (ShareLink $link): array => [
                     'id' => $link->id,
                     'url' => route('share.show', $link->token),
@@ -477,8 +482,12 @@ class MyFilesController extends Controller
             // Somewhere this client could have uploaded it in the first
             // place — the same rule update() enforces, so the picker cannot
             // offer a destination the save would refuse.
-            'folders' => Folder::query()->visibleToClient($client)->orderBy('name')->get()
-                ->filter(fn (Folder $folder): bool => Folder::uploadableBy($client, $folder))
+            'folders' => ($visible = Folder::query()->visibleToClient($client)->orderBy('name')->get())
+                ->filter(fn (Folder $folder): bool => Folder::uploadableBy(
+                    $client,
+                    $folder,
+                    array_values(array_map(intval(...), $visible->modelKeys())),
+                ))
                 ->map(fn (Folder $folder): array => [
                     'id' => $folder->id,
                     'name' => $folder->name,
@@ -525,6 +534,8 @@ class MyFilesController extends Controller
         abort_unless($client !== null && $client->isClient(), 404);
 
         Gate::authorize('update', $file);
+
+        ListSize::enforce($request, ['categories' => ListSize::CATEGORIES]);
 
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:255'],

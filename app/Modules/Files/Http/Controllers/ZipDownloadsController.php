@@ -21,7 +21,6 @@ use App\Modules\Files\Uploads\StoreUploadedFile;
 use App\Modules\Platform\Settings\Setting;
 use App\Modules\Platform\Settings\Settings;
 use App\Support\ContentDisposition;
-use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -41,7 +40,7 @@ class ZipDownloadsController extends Controller
     /**
      * A generous but real cap — abuse/foot-gun guard, not a tunable Setting.
      */
-    private const MAX_FILES = 10000;
+    public const MAX_FILES = 10000;
 
     public function __construct(
         private readonly ActivityLogger $activity,
@@ -74,9 +73,12 @@ class ZipDownloadsController extends Controller
         abort_if($inFlight, 429, __('A zip download is already being prepared. Wait for that one to finish before starting another.'));
 
         $validated = $request->validate([
-            'file_ids' => ['array'],
+            // Bounded before it becomes a whereIn: a JSON body is not
+            // held to max_input_vars, and past the database's placeholder
+            // limit the query fails outright.
+            'file_ids' => ['array', 'max:'.self::MAX_FILES],
             'file_ids.*' => ['integer'],
-            'folder_ids' => ['array'],
+            'folder_ids' => ['array', 'max:1000'],
             'folder_ids.*' => ['integer'],
         ]);
 
@@ -193,8 +195,30 @@ class ZipDownloadsController extends Controller
         // the whole archive is refused and a fresh one leaves the file out.
         $contained = $zipDownload->contained_file_ids;
 
+        // An archive from an older release recorded no contents, so there
+        // is nothing to ask the question of. Refused rather than handed
+        // over unchecked; ordering the selection again is one click.
         abort_if(
-            $contained !== null && File::query()
+            $contained === null,
+            423,
+            __('This archive was prepared before an update. Download the selection again.'),
+        );
+
+        // Asked on every fetch, the first and any later one, the way a
+        // single file's download asks the policy on every request. The
+        // archive was built while its requester could see everything in
+        // it, but it waits up to a day, and access can end in that time:
+        // unshared, expired, deleted. Without this the prepared archive is
+        // the way around the revocation. A deleted file is not found at
+        // all, so a member missing from the query refuses too.
+        abort_if(
+            ! $this->stillViewable($contained, $user),
+            403,
+            __('You no longer have access to a file in this archive.'),
+        );
+
+        abort_if(
+            File::query()
                 ->whereIn('id', $contained)
                 ->whereNotIn('scan_status', ScanStatus::availableValues())
                 ->exists(),
@@ -219,6 +243,20 @@ class ZipDownloadsController extends Controller
     }
 
     /**
+     * Whether the requester may still see every file an archive holds.
+     *
+     * @param  list<int>  $fileIds
+     */
+    private function stillViewable(array $fileIds, User $requester): bool
+    {
+        $fileIds = array_values(array_unique($fileIds));
+        $files = File::query()->whereIn('id', $fileIds)->get();
+
+        return $files->count() === count($fileIds)
+            && $files->every(fn (File $file): bool => Gate::forUser($requester)->allows('view', $file));
+    }
+
+    /**
      * Hand the archive over, once: refuse it if anything inside is out of
      * allowance, otherwise count everything it holds as downloaded.
      *
@@ -234,30 +272,17 @@ class ZipDownloadsController extends Controller
      * the same selection afresh is the way through: the build leaves the
      * spent file out and names it in skipped_files.
      *
-     * An archive from before the job recorded its contents is handed over
-     * the way it always was, without this check. Its contents can only be
-     * guessed at by resolving the selection again, and guessing is exactly
-     * what must not decide a refusal: the same reconstruction both refuses
-     * over files the archive does not hold and misses files it does. Those
-     * rows stop existing within a day or two of an upgrade, and until then
-     * they behave as they did before this change rather than worse.
+     * download() has already refused an archive with no recorded contents.
      */
     private function deliverOnce(ZipDownload $zipDownload, User $requester): void
     {
-        $recorded = $zipDownload->contained_file_ids;
-
-        // What the job wrote down, read back as it stands — deliberately
-        // not filtered by what the requester may see today. The bytes are
-        // in the archive already, so a file that has since expired or left
-        // their scope is still being given to them, and a count that
-        // quietly dropped it would understate what was taken.
-        $contained = $recorded === null
-            ? $this->resolveSelection($zipDownload, $requester)
-            : File::query()->whereIn('id', $recorded)->get();
+        // What the job wrote down, read back as it stands. download() has
+        // already refused the archive if the requester may no longer see
+        // any of it, so everything here is still theirs to take.
+        $contained = File::query()->whereIn('id', $zipDownload->contained_file_ids ?? [])->get();
 
         abort_if(
-            $recorded !== null
-                && $contained->contains(fn (File $file): bool => ! $this->allowance->allows($file, $requester)),
+            $contained->contains(fn (File $file): bool => ! $this->allowance->allows($file, $requester)),
             403,
             __('Those files have reached their download limit.'),
         );
@@ -267,51 +292,30 @@ class ZipDownloadsController extends Controller
         // Same reasoning as the conditional increment guarding a share
         // link's max_downloads in PublicShareController. The other request
         // still receives the archive — that is the re-fetch rule above.
-        $claimed = ZipDownload::query()
-            ->whereKey($zipDownload->id)
-            ->whereNull('delivered_at')
-            ->update(['delivered_at' => now()]);
+        //
+        // The claim and the entries sit inside DownloadAllowance::takeAll,
+        // which holds every capped file while it re-checks them, so two
+        // archives (or an archive and a download) sharing a capped file
+        // cannot both pass the check above before either is counted.
+        $taken = $this->allowance->takeAll($contained, $requester, function () use ($zipDownload, $contained): void {
+            $claimed = ZipDownload::query()
+                ->whereKey($zipDownload->id)
+                ->whereNull('delivered_at')
+                ->update(['delivered_at' => now()]);
 
-        if ($claimed === 0) {
-            return;
-        }
-
-        // Every file actually bundled gets a FileDownloaded entry —
-        // otherwise a file's download history/count would silently miss
-        // zip downloads.
-        foreach ($contained as $file) {
-            $this->activity->log(Action::FileDownloaded, subject: $file);
-        }
-    }
-
-    /**
-     * What an archive built before the job recorded its contents is taken
-     * to hold: the selection, resolved again, which is how this worked
-     * throughout. Only reachable for rows written by an older release,
-     * and PurgeZipDownloadsCommand removes those within a day.
-     *
-     * @return Collection<int, File>
-     */
-    private function resolveSelection(ZipDownload $zipDownload, User $requester): Collection
-    {
-        $visible = $this->viewable->for($requester);
-        $fileIds = collect($zipDownload->file_ids);
-
-        foreach ($zipDownload->folder_ids as $folderId) {
-            $folder = Folder::query()->find($folderId);
-
-            if ($folder !== null) {
-                $fileIds = $fileIds->merge((clone $visible)->whereIn('folder_id', $folder->subtreeFolderIds())->pluck('id'));
+            if ($claimed === 0) {
+                return;
             }
-        }
 
-        // Whatever the job left out is not in the archive and must not
-        // be logged as delivered — otherwise a file refused for reaching
-        // its limit would be recorded as downloaded again, pushing it
-        // further past it.
-        $skipped = collect($zipDownload->skipped_files ?? [])->pluck('id')->all();
+            // Every file actually bundled gets a FileDownloaded entry —
+            // otherwise a file's download history/count would silently miss
+            // zip downloads.
+            foreach ($contained as $file) {
+                $this->activity->log(Action::FileDownloaded, subject: $file);
+            }
+        });
 
-        return (clone $visible)->whereIn('id', $fileIds->unique())->whereNotIn('id', $skipped)->get();
+        abort_unless($taken, 403, __('Those files have reached their download limit.'));
     }
 
     private function filenameFor(ZipDownload $zipDownload): string

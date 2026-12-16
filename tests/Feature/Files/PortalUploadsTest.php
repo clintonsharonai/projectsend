@@ -7,6 +7,7 @@ use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLog;
 use App\Modules\Files\Access\StaffLibraryScope;
 use App\Modules\Files\Models\File;
+use App\Modules\Files\Uploads\UploadSession;
 use App\Modules\Identity\Models\Role;
 use App\Modules\Identity\Models\RolePermission;
 use App\Modules\Identity\Permissions\Permission;
@@ -15,6 +16,7 @@ use App\Modules\Identity\UserType;
 use App\Modules\Notifications\InAppNotification;
 use App\Modules\Platform\Settings\Setting;
 use App\Modules\Platform\Settings\Settings;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Testing\TestResponse;
 use Inertia\Testing\AssertableInertia;
@@ -178,4 +180,46 @@ test('a client upload notifies staff who can see uploads, in-app', function () {
         ->and($entry->data)->toBe(['clientName' => $client->name, 'itemName' => $file->name, 'fileId' => $file->id]);
 
     expect(InAppNotification::query()->where('user_id', $unrelatedStaff->id)->exists())->toBeFalse();
+});
+
+/*
+ * The notifier authorizes nothing, so the recipient list is the whole of
+ * the decision. Every staff member who could upload was told, so a Client
+ * Manager learned the name of every client who uploaded and what, roster
+ * or not.
+ */
+test('a client upload notifies a client-scoped staff member only when the client is theirs', function () {
+    $client = User::factory()->client()->create();
+    grantUploadToClient($client);
+    $theirs = User::factory()->role(SystemRole::ClientManager)->create();
+    $theirs->assignedClients()->sync([$client->id]);
+    $someoneElses = User::factory()->role(SystemRole::ClientManager)->create();
+    $someoneElses->assignedClients()->sync([User::factory()->client()->create()->id]);
+
+    $this->actingAs($client);
+    uploadAsClient()->assertOk();
+
+    expect(InAppNotification::query()->where('user_id', $theirs->id)->where('type', 'client_uploaded')->exists())->toBeTrue()
+        ->and(InAppNotification::query()->where('user_id', $someoneElses->id)->exists())->toBeFalse();
+});
+
+/*
+ * The quota check counted what was open and then opened one more, so
+ * uploads started together each saw room for themselves and a quota could
+ * be overshot by as many as a client started at once. The count and the
+ * new session now happen under one lock per person.
+ */
+test('a client\'s upload is reserved against their quota under a lock', function () {
+    $client = User::factory()->client()->create();
+    grantUploadToClient($client);
+    $heldWhileCreating = null;
+
+    UploadSession::creating(function () use ($client, &$heldWhileCreating): void {
+        $heldWhileCreating = ! Cache::lock('upload-reserve:'.$client->id, 1)->get();
+    });
+
+    $this->actingAs($client)->postJson('/uploads', ['filename' => 'a.pdf', 'size' => 10, 'type' => 'application/pdf'])->assertOk();
+
+    expect($heldWhileCreating)->toBeTrue()
+        ->and(Cache::lock('upload-reserve:'.$client->id, 1)->get())->toBeTrue();
 });

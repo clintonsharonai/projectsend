@@ -13,9 +13,11 @@ use App\Modules\Comments\CommentScope;
 use App\Modules\Files\Access\ClientIdentityScope;
 use App\Modules\Files\Access\ShareTargets;
 use App\Modules\Files\Access\StaffLibraryScope;
+use App\Modules\Files\Access\ViewableFileScope;
 use App\Modules\Files\DownloadLimitScope;
 use App\Modules\Files\Editing\ApplyFileEdits;
 use App\Modules\Files\Editing\FileExpiry;
+use App\Modules\Files\Folders\FolderReach;
 use App\Modules\Files\Models\Category;
 use App\Modules\Files\Models\File;
 use App\Modules\Files\Models\Folder;
@@ -27,6 +29,7 @@ use App\Modules\Files\Versions\FileVersionLinks;
 use App\Modules\Files\Versions\FileVersions;
 use App\Modules\Platform\Settings\Setting;
 use App\Modules\Platform\Settings\Settings;
+use App\Support\ListSize;
 use App\Support\PublicUrl;
 use App\Support\Rules;
 use Illuminate\Http\RedirectResponse;
@@ -214,7 +217,10 @@ class FilesController extends Controller
                 'public_url' => $file->isEffectivelyPublic()
                     ? $this->publicUrl->for($file)
                     : null,
-                'public_via_folder' => $file->folder?->publicSourceName(),
+                // Which folder makes the file public. Named only when the
+                // viewer can reach it; otherwise the screen still locks the
+                // toggle and says why, without the name.
+                'public_via_folder' => $this->publicSourceFor($file, $viewer),
                 'created_at' => $file->created_at?->toIso8601String(),
                 'is_revision' => $file->isRevision(),
                 'version' => $this->versionLinks->for(
@@ -225,7 +231,12 @@ class FilesController extends Controller
             ],
             'sharing_root' => $sharingRoot === null ? null : [
                 'id' => $sharingRoot->id,
-                'name' => $sharingRoot->name,
+                // The original may be outside this viewer's library; its
+                // sharing still governs this file, but its name is not
+                // theirs to read.
+                'name' => app(ViewableFileScope::class)->for($viewer)->whereKey($sharingRoot->id)->exists()
+                    ? $sharingRoot->name
+                    : __('the original version'),
                 'url' => route('files.edit', $sharingRoot, false).'?tab=sharing',
             ],
             'can_update_root' => $sharingRoot !== null && Gate::forUser($viewer)->allows('update', $sharingRoot),
@@ -283,6 +294,8 @@ class FilesController extends Controller
     {
         Gate::authorize('update', $file);
 
+        ListSize::enforce($request, ['categories' => ListSize::CATEGORIES]);
+
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string', 'max:2000'],
@@ -318,6 +331,13 @@ class FilesController extends Controller
             // And one they may publish into, if it is public. Reparenting
             // through the edit form is the same privileged write as move().
             abort_unless(Folder::uploadableBy($user, $destination), 403);
+        }
+
+        // Out of a shared folder is unsharing from whoever it reached,
+        // asked whether the file goes to another folder or to the top.
+        if ($folderId !== $file->folder_id) {
+            $refusal = app(FolderReach::class)->fileMoveRefusal($user, $file->folder, $destination ?? null);
+            abort_if($refusal !== null, 403, (string) $refusal);
         }
 
         // Normalised into the shape ApplyFileEdits reads, then handed
@@ -389,6 +409,15 @@ class FilesController extends Controller
             abort_unless(Folder::uploadableBy($user, $destination), 403);
         }
 
+        // Out of a shared folder is unsharing from whoever it reached.
+        if ($user !== null && $folderId !== $file->folder_id) {
+            $refusal = app(FolderReach::class)->fileMoveRefusal($user, $file->folder, $destination ?? null);
+
+            if ($refusal !== null) {
+                return back()->with('error', $refusal);
+            }
+        }
+
         $file->update(['folder_id' => $folderId]);
 
         $this->activity->log(Action::FileUpdated, subject: $file);
@@ -409,9 +438,18 @@ class FilesController extends Controller
         $user = $request->user();
         assert($user !== null);
 
+        // Bounded like a zip's selection (ZipDownloadsController::MAX_FILES):
+        // a selection now survives paging, so a long list is ordinary, and
+        // each id costs a policy check. Checked before anything else.
+        ListSize::enforce($request, [
+            'file_ids' => ZipDownloadsController::MAX_FILES,
+            'add_category_ids' => ListSize::CATEGORIES,
+            'remove_category_ids' => ListSize::CATEGORIES,
+        ]);
+
         $validated = $request->validate([
-            'file_ids' => ['required', 'array', 'min:1'],
-            'file_ids.*' => ['integer', 'distinct'],
+            'file_ids' => ['required', 'array', 'min:1', 'max:'.ZipDownloadsController::MAX_FILES],
+            'file_ids.*' => ['integer'],
 
             'folder_action' => ['required', Rule::in(['no_change', 'move'])],
             'folder_id' => Rules::folderId(),
@@ -466,6 +504,26 @@ class FilesController extends Controller
             ->filter(fn (File $file): bool => Gate::forUser($user)->allows('update', $file));
 
         abort_if($files->isEmpty(), 422, __('None of the selected files could be edited.'));
+
+        // Out of a shared folder is unsharing from whoever it reached; one
+        // file that may not leave keeps the whole batch where it is, the
+        // same as a destination none of them may enter.
+        if ($validated['folder_action'] === 'move') {
+            $destinationFolder = $targetFolderId === null ? null : Folder::query()->whereKey($targetFolderId)->first();
+            $reach = app(FolderReach::class);
+
+            foreach ($files as $file) {
+                if ($file->folder_id === $targetFolderId) {
+                    continue;
+                }
+
+                $refusal = $reach->fileMoveRefusal($user, $file->folder, $destinationFolder);
+
+                if ($refusal !== null) {
+                    return back()->with('error', $refusal);
+                }
+            }
+        }
 
         $canSetExpiration = $user->can('set_file_expiration_date');
         $canLimitDownloads = $user->can('limit_downloads');
@@ -530,7 +588,8 @@ class FilesController extends Controller
             }
         });
 
-        $requested = count($validated['file_ids']);
+        // Repeats are harmless, and not counted twice.
+        $requested = count(array_unique(array_map(intval(...), $validated['file_ids'])));
 
         // Two different reasons a selected file can go unchanged, and they
         // are not the same sentence. Files dropped by the Gate::allows
@@ -586,9 +645,11 @@ class FilesController extends Controller
         $user = $request->user();
         assert($user !== null);
 
+        ListSize::enforce($request, ['file_ids' => ZipDownloadsController::MAX_FILES]);
+
         $validated = $request->validate([
-            'file_ids' => ['required', 'array', 'min:1'],
-            'file_ids.*' => ['integer', 'distinct'],
+            'file_ids' => ['required', 'array', 'min:1', 'max:'.ZipDownloadsController::MAX_FILES],
+            'file_ids.*' => ['integer'],
         ]);
 
         $files = File::query()->whereIn('id', $validated['file_ids'])->get()
@@ -606,5 +667,26 @@ class FilesController extends Controller
         });
 
         return back()->with('success', trans_choice(':count file deleted.|:count files deleted.', $files->count(), ['count' => $files->count()]));
+    }
+
+    private function publicSourceFor(File $file, User $viewer): ?string
+    {
+        $folder = $file->folder;
+        $name = $folder?->publicSourceName();
+
+        if ($folder === null || $name === null) {
+            return null;
+        }
+
+        $source = $folder->public ? $folder : Folder::query()
+            ->whereIn('id', $folder->ancestorIds())
+            ->where('public', true)
+            ->get()
+            ->sortByDesc(fn (Folder $f): int => count($f->ancestorIds()))
+            ->first();
+
+        return $source !== null && app(StaffLibraryScope::class)->allowsFolder($viewer, $source)
+            ? $name
+            : __('a folder above this one');
     }
 }

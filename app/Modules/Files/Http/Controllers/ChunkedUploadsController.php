@@ -9,10 +9,12 @@ use App\Models\User;
 use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLogger;
 use App\Modules\Clients\ClientStorageUsage;
+use App\Modules\Files\Access\StaffLibraryScope;
 use App\Modules\Files\Models\File;
 use App\Modules\Files\Folders\ClientHomeFolders;
+use App\Modules\Files\Folders\UploadFolderPath;
 use App\Modules\Files\Models\Folder;
-use App\Modules\Files\Notifications\AdminClientUploadedNotification;
+use App\Modules\Files\Uploads\ClientUploadMail;
 use App\Modules\Files\Uploads\LocalPartStore;
 use App\Modules\Files\Uploads\PartTooLargeException;
 use App\Modules\Files\Uploads\StoreUploadedFile;
@@ -33,7 +35,6 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -60,6 +61,7 @@ class ChunkedUploadsController extends Controller
         private readonly ActivityLogger $activity,
         private readonly ClientHomeFolders $homeFolders,
         private readonly FileVersions $versions,
+        private readonly UploadFolderPath $folderPaths,
     ) {}
 
     /**
@@ -78,6 +80,12 @@ class ChunkedUploadsController extends Controller
             'description' => ['nullable', 'string', 'max:2000'],
             'folder_id' => Rules::folderId(),
             'previous_file_id' => ['nullable', 'integer'],
+            // The file's path inside a folder uploaded whole, such as
+            // "Project_A/Drawings/plan.pdf". Each folder in it is found, or
+            // created, inside folder_id, and the file goes in the last one.
+            // Creating a folder needs permission to create folders. Ignored
+            // together with previous_file_id.
+            'relative_path' => ['nullable', 'string', 'max:4096'],
         ]);
 
         $maxMb = (int) $this->settings->get(Setting::MaxFileSizeMb);
@@ -105,81 +113,114 @@ class ChunkedUploadsController extends Controller
             $folder = $this->homeFolders->for($user);
         }
 
+        // The starting folder has to be one this person may upload into
+        // before anything is created inside it.
         abort_unless(Folder::uploadableBy($user, $folder), 403);
 
-        // One session per file, and a person uploads a handful at a time.
-        // A cap is here because nothing else counts sessions: for anyone
-        // without a quota to spend — staff, and clients on an installation
-        // that sets no quotas — the number of sessions is the only thing
-        // standing between a declared size and any multiple of it.
-        $openSessions = UploadSession::query()->where('user_id', $user->id)->count();
-        $maxOpen = max(1, (int) config('projectsend.uploads.max_open_sessions'));
 
-        if ($openSessions >= $maxOpen) {
-            throw ValidationException::withMessages([
-                'filename' => __('Too many uploads are already in progress. Finish or cancel one and try again.'),
-            ]);
-        }
+        // The session cap and the quota below are both "count what is open,
+        // then open one more", so two requests starting together each saw
+        // room for themselves: a quota could be overshot by as many uploads
+        // as a client started at once. One lock per person, held from the
+        // count to the new session, makes each reservation see the last.
+        $lock = Cache::lock('upload-reserve:'.$user->id, 10);
+        $lock->block(5);
 
-        // The declared size here is client-supplied and unverified until
-        // complete()'s real assembled byte count — re-checked there too.
-        if ($user->isClient()) {
-            $quotaBytes = $this->storageUsage->quotaBytes($user);
+        try {
+            // One session per file, and a person uploads a handful at a time.
+            // A cap is here because nothing else counts sessions: for anyone
+            // without a quota to spend — staff, and clients on an installation
+            // that sets no quotas — the number of sessions is the only thing
+            // standing between a declared size and any multiple of it.
+            $openSessions = UploadSession::query()->where('user_id', $user->id)->count();
+            $maxOpen = max(1, (int) config('projectsend.uploads.max_open_sessions'));
 
-            // Sessions already open count too, at the size they declared.
-            // A quota measured against stored files alone is spent twice
-            // over by opening the sessions one after another: each one is
-            // told there is room, because the ones before it had not
-            // finished and so had not become files. putPart() holds each
-            // session to its declaration, so reserving the declarations
-            // here is what puts bytes waiting on the temporary volume
-            // under the same ceiling as bytes that landed.
-            $pendingBytes = (int) UploadSession::query()->where('user_id', $user->id)->sum('size');
-
-            if ($quotaBytes > 0 && $this->storageUsage->usedBytes($user) + $pendingBytes + (int) $validated['size'] > $quotaBytes) {
+            if ($openSessions >= $maxOpen) {
                 throw ValidationException::withMessages([
-                    'size' => __('This upload would exceed your storage quota of :quota MB.', [
-                        // The resolved quota, not the column: a client who
-                        // was never given one of their own carries 0 there
-                        // and inherits the site default, so printing the
-                        // column reads "your storage quota of 0 MB" at the
-                        // moment somebody is asking what their limit is.
-                        'quota' => (string) $this->storageUsage->quotaMb($user),
-                    ]),
+                    'filename' => __('Too many uploads are already in progress. Finish or cancel one and try again.'),
                 ]);
             }
-        }
 
-        if (! $this->extensionPolicy->isAllowed($user, $validated['filename'])) {
-            throw ValidationException::withMessages([
-                'filename' => __('This file type is not allowed for upload.'),
-            ]);
-        }
+            // The declared size here is client-supplied and unverified until
+            // complete()'s real assembled byte count — re-checked there too.
+            if ($user->isClient()) {
+                $quotaBytes = $this->storageUsage->quotaBytes($user);
 
-        // Checked here, before a single byte is sent, so a rejected pick
-        // costs nothing. FileVersions::link() re-checks it at complete()
-        // through FilePolicy::setVersion — that is the boundary; this is
-        // the courtesy.
-        $previousFileId = null;
-        if (($validated['previous_file_id'] ?? null) !== null) {
-            $previousFileId = $this->resolvableOriginal($user, (int) $validated['previous_file_id'])?->id;
+                // Sessions already open count too, at the size they declared.
+                // A quota measured against stored files alone is spent twice
+                // over by opening the sessions one after another: each one is
+                // told there is room, because the ones before it had not
+                // finished and so had not become files. putPart() holds each
+                // session to its declaration, so reserving the declarations
+                // here is what puts bytes waiting on the temporary volume
+                // under the same ceiling as bytes that landed.
+                $pendingBytes = (int) UploadSession::query()->where('user_id', $user->id)->sum('size');
 
+                if ($quotaBytes > 0 && $this->storageUsage->usedBytes($user) + $pendingBytes + (int) $validated['size'] > $quotaBytes) {
+                    throw ValidationException::withMessages([
+                        'size' => __('This upload would exceed your storage quota of :quota MB.', [
+                            // The resolved quota, not the column: a client who
+                            // was never given one of their own carries 0 there
+                            // and inherits the site default, so printing the
+                            // column reads "your storage quota of 0 MB" at the
+                            // moment somebody is asking what their limit is.
+                            'quota' => (string) $this->storageUsage->quotaMb($user),
+                        ]),
+                    ]);
+                }
+            }
+
+            if (! $this->extensionPolicy->isAllowed($user, $validated['filename'])) {
+                throw ValidationException::withMessages([
+                    'filename' => __('This file type is not allowed for upload.'),
+                ]);
+            }
+
+            // Checked here, before a single byte is sent, so a rejected pick
+            // costs nothing. FileVersions::link() re-checks it at complete()
+            // through FilePolicy::setVersion — that is the boundary; this is
+            // the courtesy.
+            $previousFileId = null;
+            if (($validated['previous_file_id'] ?? null) !== null) {
+                $previousFileId = $this->resolvableOriginal($user, (int) $validated['previous_file_id'])?->id;
+
+                if ($previousFileId === null) {
+                    throw ValidationException::withMessages([
+                        'previous_file_id' => __('That file can\'t be used as the previous version.'),
+                    ]);
+                }
+            }
+
+            // A file from inside a dropped folder goes into the matching
+            // subfolder, made if it is not there yet, under the same rules
+            // as the New folder button. Not for a new version of a file:
+            // that belongs beside the one it replaces. Last, after every
+            // check that could still refuse the upload, so a refused one
+            // leaves no empty folders behind.
             if ($previousFileId === null) {
-                throw ValidationException::withMessages([
-                    'previous_file_id' => __('That file can\'t be used as the previous version.'),
-                ]);
+                // And the folder it ends up in, which may be one that
+                // already existed and was only found -- asked before the
+                // new folders are kept, so a refusal keeps none of them.
+                $folder = $this->folderPaths->resolve(
+                    $user,
+                    $folder,
+                    $validated['relative_path'] ?? null,
+                    fn (?Folder $target) => abort_unless(Folder::uploadableBy($user, $target), 403),
+                );
             }
-        }
 
-        $session = UploadSession::query()->create([
-            'user_id' => $user->id,
-            'folder_id' => $folder?->id,
-            'previous_file_id' => $previousFileId,
-            'original_name' => $validated['filename'],
-            'size' => (int) $validated['size'],
-            'mime_type' => $validated['type'] ?? null,
-            'description' => $validated['description'] ?? null,
-        ]);
+            $session = UploadSession::query()->create([
+                'user_id' => $user->id,
+                'folder_id' => $folder?->id,
+                'previous_file_id' => $previousFileId,
+                'original_name' => $validated['filename'],
+                'size' => (int) $validated['size'],
+                'mime_type' => $validated['type'] ?? null,
+                'description' => $validated['description'] ?? null,
+            ]);
+        } finally {
+            $lock->release();
+        }
 
         return response()->json([
             'uploadId' => $session->id,
@@ -276,18 +317,23 @@ class ChunkedUploadsController extends Controller
 
         try {
             $stream = $request->getContent(true);
-            $etag = $this->parts->storePart($session, $part, $stream, $reserve);
+            $etag = $this->parts->storePart(
+                $session, $part, $stream, $reserve,
+                $request->header('Content-Length') !== null ? (int) $request->header('Content-Length') : null,
+            );
         } catch (PartTooLargeException) {
             abort(413);
+        } catch (\UnexpectedValueException $exception) {
+            abort(400, $exception->getMessage());
         } finally {
             if (is_resource($stream)) {
                 fclose($stream);
             }
 
-            // In the finally, because every way out of here needs it: the
-            // refused part was deleted and weighs nothing, a client that
-            // hung up left a short one, and a clean write leaves exactly
-            // what it reserved. Without this a client's own retries would
+            // In the finally, because every way out of here needs it: an
+            // interrupted replacement preserves the previous complete part,
+            // a failed first attempt weighs nothing, and a clean write
+            // leaves exactly what arrived. Without this a client's own retries would
             // slowly exhaust a session that has plenty of room.
             $session->settleStaged($reserve, $this->parts->partSize($session, $part));
         }
@@ -375,7 +421,13 @@ class ChunkedUploadsController extends Controller
         // both assemble into the one target file and create two File rows.
         // The lock's TTL releases the claim if a completion dies mid-flight,
         // so a later retry still works.
-        $lock = Cache::lock('upload-complete:'.$session->id, 120);
+        // Hashing and assembling multi-gigabyte uploads can exceed PHP's default
+        // 30 CPU seconds. Keep the completion lock longer than this budget.
+        if (function_exists('set_time_limit')) {
+            set_time_limit(600);
+        }
+
+        $lock = $session->completionLock(900);
 
         if (! $lock->get()) {
             throw ValidationException::withMessages([
@@ -397,6 +449,19 @@ class ChunkedUploadsController extends Controller
      */
     private function finalise(UploadSession $session, User $user): JsonResponse
     {
+        // Asked again here, not only in store(): an upload can stay open
+        // for a day, and an administrator who restricts file types in the
+        // meantime meant it for uploads not yet finished too. Nothing has
+        // been assembled yet, so the parts are all there is to discard.
+        if (! $this->extensionPolicy->isAllowed($user, $session->original_name)) {
+            $this->parts->abort($session);
+            $session->delete();
+
+            throw ValidationException::withMessages([
+                'filename' => __('This file type is not allowed for upload.'),
+            ]);
+        }
+
         $extension = strtolower(pathinfo($session->original_name, PATHINFO_EXTENSION));
         $targetPath = now()->format('Y/m').'/'.Str::uuid()->toString().($extension !== '' ? '.'.$extension : '');
 
@@ -444,8 +509,10 @@ class ChunkedUploadsController extends Controller
         // Never trust the client-supplied `type` (store()'s $session->mime_type) for
         // what gets served back — FileThumbnailController::preview() serves files
         // inline using this value, so a spoofed "text/html" would execute script in
-        // the previewer's browser. Detect the real mime type from the assembled bytes.
-        $mimeType = Storage::disk($assembled['disk'])->mimeType($assembled['path']) ?: 'application/octet-stream';
+        // the previewer's browser. Detected from the assembled bytes, by
+        // the part store, before they left this machine: asked of an
+        // external disk afterwards, the answer is a guess from the name.
+        $mimeType = $assembled['mime_type'];
 
         // Re-resolved rather than taken from the session. A chunked
         // upload is two requests, and store()'s rule only ever sees the
@@ -460,9 +527,15 @@ class ChunkedUploadsController extends Controller
         // throwing away somebody's finished transfer over a folder that
         // vanished underneath them is the harsher of the two surprises —
         // the file lands somewhere they can see it and move it.
-        $folderId = $session->folder_id !== null && Folder::query()->whereKey($session->folder_id)->exists()
-            ? $session->folder_id
-            : null;
+        //
+        // The same goes for store()'s permission check, which is asked
+        // again here for the same reason: a role can lose the right to
+        // upload there, or the folder can turn public, while the bytes are
+        // in flight. Filing it anyway would publish a file for somebody no
+        // longer allowed to (GHSA-8xm4-pp4x-r3j6). The root publishes
+        // nothing, so the file goes there instead.
+        $folder = $session->folder_id !== null ? Folder::query()->whereKey($session->folder_id)->first() : null;
+        $folderId = $folder !== null && Folder::uploadableBy($user, $folder) ? $folder->id : null;
 
         $file = $this->storeFile->create(
             uploader: $user,
@@ -500,14 +573,11 @@ class ChunkedUploadsController extends Controller
         // member uploading their own file isn't "someone to notify
         // about", only a client uploading is.
         if ($user->isClient()) {
-            if ($this->settings->get(Setting::EmailNotificationsEnabled) === true) {
-                $adminEmails = $this->settings->get(Setting::AdminNotificationEmails);
-                foreach (is_array($adminEmails) ? $adminEmails : [] as $email) {
-                    Notification::route('mail', $email)->notify(new AdminClientUploadedNotification($user->name, $file->name, $file->id));
-                }
-            }
+            // One email per burst rather than per file: a folder upload is
+            // hundreds of files. See ClientUploadMail.
+            app(ClientUploadMail::class)->queue($user, $file);
 
-            $this->notifier->send('client_uploaded', $this->staffWhoCanSeeUploads(), subject: $file, data: [
+            $this->notifier->send('client_uploaded', $this->staffWhoCanSeeUploads($user), subject: $file, data: [
                 'clientName' => $user->name,
                 'itemName' => $file->name,
                 'fileId' => $file->id,
@@ -566,27 +636,51 @@ class ChunkedUploadsController extends Controller
      * Staff who could already open this file via the activity log's own
      * link-resolution rule (upload, edit_files, or edit_others_files) —
      * the same permission set, just evaluated per-candidate instead of
-     * per-viewer.
+     * per-viewer — and whose client scope reaches the client who uploaded
+     * it. The notifier authorizes nothing, so the recipients are the whole
+     * of the decision: without the scope, every Client Manager was told
+     * the name of every client who uploaded and what they uploaded,
+     * roster or not. QuarantineNotifier asks the same question.
      *
      * @return list<User>
      */
-    private function staffWhoCanSeeUploads(): array
+    private function staffWhoCanSeeUploads(User $uploader): array
     {
-        return array_values(User::query()->where('type', UserType::Staff)->get()
+        $scope = app(StaffLibraryScope::class);
+
+        return array_values(User::query()->where('type', UserType::Staff)->where('active', true)->get()
             ->filter(fn (User $staff): bool => $this->permissions->allows($staff, Permission::Upload)
                 || $this->permissions->allows($staff, Permission::EditFiles)
                 || $this->permissions->allows($staff, Permission::EditOthersFiles))
+            ->filter(function (User $staff) use ($scope, $uploader): bool {
+                $uploaders = $scope->uploaderIds($staff);
+
+                return $uploaders === null || in_array($uploader->id, $uploaders, true);
+            })
             ->all());
     }
 
-    public function destroy(Request $request, UploadSession $session): RedirectResponse|Response
+    public function destroy(Request $request, UploadSession $session): RedirectResponse|Response|JsonResponse
     {
         $this->authorizeSession($request, $session);
 
         $originalName = $session->original_name;
 
-        $this->parts->abort($session);
-        $session->delete();
+        // Not while the parts are being assembled: that completion may
+        // still succeed, and is the only thing that should decide what
+        // happens to them. A 409 tells the caller the upload is not gone.
+        $lock = $session->completionLock(30);
+
+        if (! $lock->get()) {
+            return response()->json(['message' => __('This upload is already being finalised.')], 409);
+        }
+
+        try {
+            $this->parts->abort($session);
+            $session->delete();
+        } finally {
+            $lock->release();
+        }
 
         $this->activity->log(Action::UploadAborted, context: ['name' => $originalName]);
 

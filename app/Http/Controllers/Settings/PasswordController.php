@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLogger;
 use App\Modules\Identity\AuthSource;
+use App\Modules\Identity\StaffSignInPolicy;
+use App\Modules\Mcp\OAuth\Grants;
 use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -16,6 +18,7 @@ use Illuminate\Validation\ValidationException;
 use Illuminate\Validation\Rules\Password;
 use Inertia\Inertia;
 use Inertia\Response;
+use App\Modules\Identity\Social\ProviderLinks;
 
 class PasswordController extends Controller
 {
@@ -39,6 +42,9 @@ class PasswordController extends Controller
             'has_local_password' => $user->auth_source === AuthSource::Local,
             // A directory's password is not this installation's to change.
             'managed_elsewhere' => $user->auth_source === AuthSource::Ldap,
+            // Staff who must sign in through a provider have no password
+            // here at all, and cannot set one (StaffSignInPolicy).
+            'required_provider' => app(StaffSignInPolicy::class)->providerFor($user)?->label(),
         ]);
     }
 
@@ -54,6 +60,10 @@ class PasswordController extends Controller
         // hash here would change nothing anybody signs in with, so the
         // honest answer is to refuse rather than to appear to work.
         abort_if($user->auth_source === AuthSource::Ldap, 403);
+
+        // A password nobody may sign in with would be one more thing to
+        // leak, and the screen says so instead of offering the form.
+        abort_if(app(StaffSignInPolicy::class)->refusesPassword($user), 403);
 
         // An account that signs in through a provider has no password to
         // prove, so this screen cannot ask it for one, and the session
@@ -83,6 +93,14 @@ class PasswordController extends Controller
         // request.
         Auth::logoutOtherDevices($validated['password']);
 
+        // The same reaction has to reach what is not a session: an API
+        // token or an assistant connection made by whoever had the old
+        // password keeps working otherwise, and an assistant connection
+        // renews itself for good.
+        $user->tokens()->delete();
+        app(Grants::class)->revokeAllFor($user, 'password changed');
+        app(ProviderLinks::class)->endAllFor($user);
+
         app(ActivityLogger::class)->log(Action::PasswordUpdated, $user);
 
         return back();
@@ -106,6 +124,7 @@ class PasswordController extends Controller
         // An account with a password uses the form above; a directory
         // account's password is not this installation's to set.
         abort_unless($user->auth_source === AuthSource::Social, 403);
+        abort_if(app(StaffSignInPolicy::class)->refusesPassword($user), 403);
 
         $status = PasswordBroker::broker()->sendResetLink(['email' => $user->email]);
 

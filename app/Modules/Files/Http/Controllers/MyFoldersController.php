@@ -8,6 +8,7 @@ use App\Http\Controllers\Controller;
 use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLogger;
 use App\Modules\Files\Folders\ClientHomeFolders;
+use App\Modules\Files\Folders\FolderCreationRules;
 use App\Modules\Files\Folders\FolderService;
 use App\Modules\Files\Models\File;
 use App\Modules\Files\Models\Folder;
@@ -38,21 +39,16 @@ class MyFoldersController extends Controller
     {
         $client = $request->user();
         abort_unless($client !== null && $client->isClient(), 404);
-        // Creating one requires upload too — an empty folder a client can
-        // never put anything in isn't useful on its own (renaming/deleting
-        // an existing one, below, doesn't carry this requirement: it stays
-        // theirs to manage even if upload is later revoked).
-        abort_unless($client->can('create_own_folders') && $client->can('upload'), 403);
 
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:255'],
             'parent_id' => Rules::folderId(),
         ]);
 
-        $parent = null;
-        if (($validated['parent_id'] ?? null) !== null) {
-            $parent = Folder::query()->visibleToClient($client)->whereKey($validated['parent_id'])->firstOrFail();
-        }
+        // Only a folder the client can see may be named as the parent.
+        $parent = ($validated['parent_id'] ?? null) !== null
+            ? Folder::query()->visibleToClient($client)->whereKey($validated['parent_id'])->firstOrFail()
+            : null;
 
         // No parent named means the top of what this client sees -- which,
         // where the installation gives them a home, is inside it rather
@@ -60,6 +56,11 @@ class MyFoldersController extends Controller
         // folder would put it beside the staff folders, which is precisely
         // the mess the home folder exists to end.
         $parent ??= $this->homeFolders->for($client);
+
+        // Public ground, folders that reach other clients, and the
+        // create_own_folders + upload pair: see FolderCreationRules, shared
+        // with the staff library and folder uploads.
+        app(FolderCreationRules::class)->authorize($client, $parent);
 
         $folder = $this->folders->create($validated['name'], $parent);
 
@@ -95,17 +96,45 @@ class MyFoldersController extends Controller
         // and the client can see those files without being able to delete
         // them individually (FilePolicy::delete denies clients outright).
         // Refuse rather than silently destroy them.
-        $foreignFiles = File::query()
+        $foreign = File::query()
             ->whereIn('folder_id', $folder->subtreeFolderIds())
-            ->where(fn ($query) => $query->whereNull('uploaded_by')->orWhere('uploaded_by', '!=', $client->id))
-            ->count();
+            ->where(fn ($query) => $query->whereNull('uploaded_by')->orWhere('uploaded_by', '!=', $client->id));
+        $foreignFiles = (clone $foreign)->count();
 
         if ($foreignFiles > 0) {
-            return back()->with('error', trans_choice(
-                'This folder cannot be deleted: it holds :count file you did not upload.|This folder cannot be deleted: it holds :count files you did not upload.',
-                $foreignFiles,
-                ['count' => (string) $foreignFiles],
-            ));
+            // Not counted when some are in a subfolder staff made, which the
+            // client cannot see: the number would tell them about files
+            // they were never shown.
+            $hidden = $foreignFiles > (clone $foreign)->visibleToClient($client)->count();
+
+            return back()->with('error', $hidden
+                ? __('This folder cannot be deleted: it holds files you did not upload.')
+                : trans_choice(
+                    'This folder cannot be deleted: it holds :count file you did not upload.|This folder cannot be deleted: it holds :count files you did not upload.',
+                    $foreignFiles,
+                    ['count' => (string) $foreignFiles],
+                ));
+        }
+
+        // The same goes for folders inside it that somebody else made:
+        // staff organise a client's folder too, and a folder carries its
+        // own sharing and public settings even while it is empty.
+        $foreignFolders = Folder::query()
+            ->whereIn('id', $folder->subtreeFolderIds())
+            ->where(fn ($query) => $query->whereNull('created_by')->orWhere('created_by', '!=', $client->id))
+            ->exists();
+
+        if ($foreignFolders) {
+            return back()->with('error', __('This folder cannot be deleted: it holds folders you did not create.'));
+        }
+
+        // Their own uploads go with the folder too, so deleting one that
+        // holds any is deleting files, and needs the permission that
+        // deleting a file one at a time needs (MyFilesController::destroy).
+        // A role without delete_files could otherwise delete everything it
+        // uploaded by putting it in a folder first.
+        if (! $client->can('delete_files') && File::query()->whereIn('folder_id', $folder->subtreeFolderIds())->exists()) {
+            return back()->with('error', __('This folder cannot be deleted while it holds files.'));
         }
 
         $name = $folder->name;

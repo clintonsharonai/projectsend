@@ -131,3 +131,66 @@ test('the library boundary does not follow an author onto their own comment', fu
 
     expect(FileComment::query()->whereKey($comment->id)->exists())->toBeFalse();
 });
+
+test('a scoped moderator cannot delete another client\'s thread on a file shared with their own client', function () {
+    $mine = User::factory()->client()->create();
+    $stranger = User::factory()->client()->create();
+    $file = File::factory()->create(['uploaded_by' => $this->admin->id]);
+    shareFileWith($file, $mine);
+    shareFileWith($file, $stranger);
+
+    $private = FileComment::factory()->for($file)->inThreadOf($stranger)->create(['author_id' => $stranger->id]);
+    $ours = FileComment::factory()->for($file)->inThreadOf($mine)->create(['author_id' => $mine->id]);
+    $moderator = commentModeratorScopedTo($mine);
+
+    $this->actingAs($moderator)->delete("/comments/{$private->id}/moderate")->assertForbidden();
+    $this->actingAs($moderator)->deleteJson("/comments/{$private->id}")->assertForbidden();
+    expect(FileComment::query()->whereKey($private->id)->exists())->toBeTrue();
+
+    // Their own client's thread is still theirs to moderate.
+    $this->actingAs($moderator)->delete("/comments/{$ours->id}/moderate")->assertRedirect();
+    expect(FileComment::query()->whereKey($ours->id)->exists())->toBeFalse();
+});
+
+test('no moderator can delete somebody else\'s only-me note', function () {
+    $colleague = User::factory()->create();
+    $file = File::factory()->create(['uploaded_by' => $this->admin->id]);
+    $note = FileComment::factory()->for($file)->onlyMe()->create(['author_id' => $colleague->id]);
+
+    $this->actingAs($this->admin)->delete("/comments/{$note->id}/moderate")->assertForbidden();
+    expect(FileComment::query()->whereKey($note->id)->exists())->toBeTrue();
+});
+
+test('a scoped moderator cannot search a hidden author\'s name out of the moderation list', function () {
+    $mine = User::factory()->client()->create(['name' => 'Roster Person']);
+    $stranger = User::factory()->client()->create(['name' => 'Zebediah Stranger']);
+    $file = File::factory()->public()->create(['uploaded_by' => $this->admin->id]);
+    shareFileWith($file, $mine);
+    shareFileWith($file, $stranger);
+    FileComment::factory()->for($file)->everyone()->create(['author_id' => $stranger->id, 'body' => 'hello']);
+    FileComment::factory()->for($file)->everyone()->create(['author_id' => $mine->id, 'body' => 'hi there']);
+    $moderator = commentModeratorScopedTo($mine);
+
+    $count = fn (string $search): int => count(json_decode((string) json_encode(
+        $this->actingAs($moderator)->get('/comments?search='.urlencode($search))->viewData('page')
+    ), true)['props']['entries']);
+
+    // The comment is listed (as "A client"), but its author's name does
+    // not find it.
+    expect($count('hello'))->toBe(1)
+        ->and($count('Zebediah'))->toBe(0)
+        ->and($count('Roster'))->toBe(1);
+});
+
+test('the pending badge counts only what the moderator may decide about', function () {
+    $mine = User::factory()->client()->create();
+    $stranger = User::factory()->client()->create();
+    $file = File::factory()->create(['uploaded_by' => $this->admin->id]);
+    shareFileWith($file, $mine);
+    shareFileWith($file, $stranger);
+    FileComment::factory()->for($file)->inThreadOf($stranger)->pending()->create(['author_id' => $stranger->id]);
+    FileComment::factory()->for($file)->inThreadOf($mine)->pending()->create(['author_id' => $mine->id]);
+    $moderator = commentModeratorScopedTo($mine);
+
+    expect(app(App\Modules\Comments\Access\VisibleCommentScope::class)->pendingTotal($moderator))->toBe(1);
+});

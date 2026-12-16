@@ -5,12 +5,15 @@ declare(strict_types=1);
 use App\Models\User;
 use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLog;
+use App\Modules\Audit\ActivityLogger;
+use App\Modules\Files\Access\DownloadAllowance;
 use App\Modules\Files\Models\File;
 use App\Modules\Files\Models\ShareLink;
 use App\Modules\Files\Models\ZipDownload;
 use App\Modules\Identity\UserType;
 use App\Modules\Platform\Settings\Setting;
 use App\Modules\Platform\Settings\Settings;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
@@ -117,22 +120,27 @@ test('the API keeps the uploader exempt from their own file\'s limit', function 
     expect($file->downloads()->count())->toBe(3);
 });
 
-test('preview is refused once the limit is spent, but never spends it', function () {
-    // preview() serves the original bytes for images unless something
-    // asks for a rendering, so an unguarded preview would be a way
-    // around every limit on the install.
+test('a capped file is never served whole through the preview', function () {
+    // preview() serves the original bytes unless something asks for a
+    // rendering, and a preview is not counted as a download. Refusing only
+    // once the cap was spent left it never spent: a file limited to two
+    // downloads could be taken whole through the preview any number of
+    // times. So a capped file is downloaded, which counts.
     $file = limitedFile(['mime_type' => 'image/jpeg', 'original_name' => 'photo.jpg', 'download_limit' => 2]);
     shareFileWith($file, $this->client);
 
-    $this->actingAs($this->client)->get("/files/{$file->id}/preview")->assertOk();
-    $this->actingAs($this->client)->get("/files/{$file->id}/preview")->assertOk();
-
-    // Two previews, and the allowance is untouched.
-    $this->actingAs($this->client)->get("/files/{$file->id}/download")->assertOk();
-    $this->actingAs($this->client)->get("/files/{$file->id}/download")->assertOk();
-
-    // Now it is spent — and the preview closes with it.
     $this->actingAs($this->client)->get("/files/{$file->id}/preview")->assertForbidden();
+
+    // The downloads themselves still work, and still count.
+    $this->actingAs($this->client)->get("/files/{$file->id}/download")->assertOk();
+    expect($file->downloads()->count())->toBe(1);
+});
+
+test('an uncapped file still previews', function () {
+    $file = limitedFile(['mime_type' => 'image/jpeg', 'original_name' => 'photo.jpg', 'download_limit' => null]);
+    shareFileWith($file, $this->client);
+
+    $this->actingAs($this->client)->get("/files/{$file->id}/preview")->assertOk();
 });
 
 test('a share link refuses a file whose own limit is spent, without spending the link', function () {
@@ -322,7 +330,10 @@ test('a spent file that is not in the archive does not refuse it', function () {
         ->and($late->downloads()->count())->toBe(1);
 });
 
-test('an archive from before its contents were recorded is handed over as it always was', function () {
+test('an archive from before its contents were recorded is refused, and nothing is counted', function () {
+    // Such a row has no contents to check limits or access against. It
+    // used to be handed over unchecked; it is refused now, and ordering
+    // the selection again builds one that records them (2026-10-28 scan).
     $folder = makeFolder('Shared');
 
     $bundled = limitedFile(['name' => 'Bundled', 'original_name' => 'bundled.pdf', 'download_limit' => null]);
@@ -335,21 +346,13 @@ test('an archive from before its contents were recorded is handed over as it alw
 
     $zip = ZipDownload::query()->findOrFail($response->json('id'));
 
-    // Stands in for a row written by an older release, which has no
-    // record of what went into the archive.
+    // Stands in for a row written by an older release.
     ZipDownload::query()->whereKey($zip->id)->update(['contained_file_ids' => null]);
 
-    // A spent file joins the folder afterwards. Resolving the selection
-    // again — all such a row can do — would sweep it up and refuse over a
-    // file the archive does not hold, so this path refuses nothing.
-    $late = limitedFile(['name' => 'Late', 'original_name' => 'late.pdf']);
-    $late->update(['folder_id' => $folder->id]);
-    spend($late, $staff);
+    $this->actingAs($staff)->get("/zip-downloads/{$zip->id}/download")->assertStatus(423);
 
-    $this->actingAs($staff)->get("/zip-downloads/{$zip->id}/download")->assertOk();
-
-    expect($bundled->downloads()->count())->toBe(1)
-        ->and($zip->fresh()->delivered_at)->not->toBeNull();
+    expect($bundled->downloads()->count())->toBe(0)
+        ->and($zip->fresh()->delivered_at)->toBeNull();
 });
 
 test('two fetches of one archive arriving together still count as one delivery', function () {
@@ -378,4 +381,58 @@ test('two fetches of one archive arriving together still count as one delivery',
     // Losing the claim means not logging: the fetch that won it is the
     // one that counts, and here that is the stand-in, which logs nothing.
     expect($file->downloads()->count())->toBe(0);
+});
+
+/*
+ * The check and the entry that counts a download were two steps, so
+ * downloads fired at once all passed before any was counted. take() runs
+ * both under a lock on the file; while a download is being recorded,
+ * nobody else can take the same file's lock.
+ */
+test('a capped download is checked and counted under one lock on the file', function () {
+    $file = limitedFile(['download_limit' => 1]);
+    $heldWhileRecording = null;
+
+    $taken = app(DownloadAllowance::class)->take($file, $this->client, function () use ($file, &$heldWhileRecording): void {
+        $heldWhileRecording = ! Cache::lock('download-allowance:'.$file->id, 1)->get();
+        app(ActivityLogger::class)->log(Action::FileDownloaded, $this->client, $file);
+    });
+
+    expect($taken)->toBeTrue()
+        ->and($heldWhileRecording)->toBeTrue()
+        ->and(Cache::lock('download-allowance:'.$file->id, 1)->get())->toBeTrue();
+
+    $recorded = false;
+    expect(app(DownloadAllowance::class)->take($file, $this->client, function () use (&$recorded): void {
+        $recorded = true;
+    }))->toBeFalse()
+        ->and($recorded)->toBeFalse();
+});
+
+// The share link was the one path left checking the file's limit and
+// logging the download as two steps, so a burst of requests to one link
+// could all pass the file's check before any of them counted.
+test('a share-link download is checked and counted under the file\'s lock', function () {
+    $file = limitedFile(['download_limit' => 1]);
+    $link = ShareLink::query()->create([
+        'shareable_type' => $file->getMorphClass(),
+        'shareable_id' => $file->id,
+        'token' => Str::random(40),
+        'created_by' => $this->uploader->id,
+    ]);
+
+    $heldWhileLogging = null;
+    ActivityLog::creating(function (ActivityLog $row) use ($file, &$heldWhileLogging): void {
+        if ($row->action === Action::ShareLinkDownloaded) {
+            $heldWhileLogging = ! Cache::lock('download-allowance:'.$file->id, 1)->get();
+        }
+    });
+
+    $this->get("/s/{$link->token}/download")->assertOk();
+
+    expect($heldWhileLogging)->toBeTrue()
+        ->and($link->fresh()->downloads_count)->toBe(1);
+
+    $this->get("/s/{$link->token}/download")->assertRedirect(route('share.show', $link->token));
+    expect($link->fresh()->downloads_count)->toBe(1);
 });

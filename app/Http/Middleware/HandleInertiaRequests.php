@@ -2,32 +2,33 @@
 
 namespace App\Http\Middleware;
 
-use App\Models\User;
 use App\Modules\Comments\Access\VisibleCommentScope;
+use App\Modules\Files\Access\StaffLibraryScope;
+use App\Modules\Files\Models\File;
+use App\Modules\Files\Queue\StalledZipBuilds;
+use App\Modules\Files\Scanning\ScanStatus;
 use App\Modules\Groups\Models\MembershipRequest;
 use App\Modules\Identity\Passwords\PasswordPolicy;
 use App\Modules\Identity\Permissions\Permission;
 use App\Modules\Identity\Permissions\PermissionChecker;
+use App\Modules\Identity\Reauthentication;
 use App\Modules\Identity\Social\SocialSettings;
-use App\Modules\Identity\UserType;
+use App\Modules\Mcp\Http\Middleware\EnsureConnectorCapability;
 use App\Modules\Notifications\InAppNotification;
+use App\Modules\Platform\Announcements\Events\ResolvingAnnouncement;
 use App\Modules\Platform\Attribution\Attribution;
 use App\Modules\Platform\Capabilities\CapabilityRegistry;
 use App\Modules\Platform\Captcha\Captcha;
 use App\Modules\Platform\Installation\Installation;
-use App\Modules\Files\Models\File;
-use App\Modules\Files\Queue\StalledZipBuilds;
-use App\Modules\Files\Scanning\ScanStatus;
 use App\Modules\Platform\Localization\LocaleRegistry;
 use App\Modules\Platform\Localization\TimezoneRegistry;
+use App\Modules\Platform\Navigation\Events\ResolvingNavigationLinks;
 use App\Modules\Platform\OfficialLinks;
 use App\Modules\Platform\Settings\Setting;
 use App\Modules\Platform\Settings\Settings;
 use App\Modules\Platform\Updates\LatestReleaseInfo;
 use App\Modules\Platform\Updates\RunningCodeState;
 use Illuminate\Foundation\Inspiring;
-use App\Modules\Platform\Announcements\Events\ResolvingAnnouncement;
-use App\Modules\Platform\Navigation\Events\ResolvingNavigationLinks;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Event;
 use Inertia\Middleware;
@@ -75,6 +76,14 @@ class HandleInertiaRequests extends Middleware
                 'permissions' => ($user = $request->user()) !== null
                     ? app(PermissionChecker::class)->grantedKeys($user)
                     : [],
+                // Whether a "current password" field means anything for
+                // this account. Without one, the forms that ask for it
+                // leave it out and the confirmation dialog offers the
+                // connected provider instead (Reauthentication).
+                'has_password' => $user === null || app(Reauthentication::class)->hasPassword($user),
+                // For hiding the few administrator-only screens (sign-in
+                // providers, LDAP); the routes' can:administer enforces it.
+                'is_administrator' => $user !== null && $user->can('administer'),
             ],
             'edition' => $capabilities->edition()->value,
             'noindex' => app(Settings::class)->get(Setting::DiscourageSearchIndexing),
@@ -89,6 +98,11 @@ class HandleInertiaRequests extends Middleware
             // ignore this and always show it.
             'attribution' => app(Attribution::class)->visible(),
             'capabilities' => $capabilities->enabledKeys(),
+            // Whether assistants may connect here: the capability and the
+            // installation's own switch together. The account settings
+            // link to AI connections follows this, not the capability
+            // alone, so it never leads to a page that answers 404.
+            'ai_connector' => EnsureConnectorCapability::granted(),
             // Sidebar entries a package asked for. Shared rather than
             // passed per page because the sidebar is on every page, and
             // dispatched unconditionally so that with nothing listening
@@ -158,8 +172,9 @@ class HandleInertiaRequests extends Middleware
         $counts = [];
 
         if ($checker->allows($user, Permission::ApproveAccountRequests)) {
-            $counts['account_requests'] = User::query()
-                ->where('type', UserType::Client)
+            // The queue's own scope, so the badge never counts requests
+            // the queue would not show this person.
+            $counts['account_requests'] = app(StaffLibraryScope::class)->clients($user)
                 ->where('account_requested', true)
                 ->count();
         }
@@ -186,15 +201,18 @@ class HandleInertiaRequests extends Middleware
         }
 
         if ($checker->allows($user, Permission::ReleaseQuarantinedFiles)) {
-            // Deliberately not library-scoped, unlike the comments count
-            // above: a quarantined file is not a file anybody is working
-            // with, it is one somebody has to decide about, and the
-            // permission is already narrow enough that whoever holds it
-            // is meant to see all of them.
-            $counts['quarantine'] = File::query()->whereIn('scan_status', [
-                ScanStatus::Infected->value,
-                ScanStatus::UnscannableBlocked->value,
-            ])->count();
+            // What the quarantine screen lists, and no more: for a
+            // client-scoped holder, files uploaded by themselves or their
+            // own clients (QuarantineController::quarantined). The badge
+            // once counted the whole installation on the grounds that the
+            // permission meant all of them; the screen was narrowed since,
+            // and a number the list never explains is a count of other
+            // clients' files.
+            $uploaders = app(StaffLibraryScope::class)->uploaderIds($user);
+            $counts['quarantine'] = File::query()
+                ->whereIn('scan_status', [ScanStatus::Infected->value, ScanStatus::UnscannableBlocked->value])
+                ->when($uploaders !== null, fn ($query) => $query->whereIn('uploaded_by', $uploaders))
+                ->count();
         }
 
         // Unlike the counts above, every authenticated user (staff or

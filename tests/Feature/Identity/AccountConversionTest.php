@@ -6,6 +6,7 @@ use App\Models\User;
 use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLog;
 use App\Modules\Files\Models\File;
+use App\Modules\Files\Models\Folder;
 use App\Modules\Groups\Models\Group;
 use App\Modules\Identity\AccountConversion;
 use App\Modules\Identity\AuthSource;
@@ -32,11 +33,11 @@ function convertRoleId(SystemRole $role): int
  * administrator — the only way to exercise the authority guards, since an
  * administrator passes `mayGrant` unconditionally.
  */
-function accountManager(): User
+function accountManager(array $without = []): User
 {
     $role = Role::query()->create(['name' => 'User Manager '.uniqid()]);
 
-    foreach (['manage_users', 'edit_users', 'edit_clients'] as $permission) {
+    foreach (array_diff(['manage_users', 'edit_users', 'edit_clients', 'create_users', 'create_clients'], $without) as $permission) {
         RolePermission::query()->create(['role_id' => $role->id, 'permission' => $permission]);
     }
 
@@ -223,6 +224,29 @@ test('demoting keeps the files they uploaded', function () {
     $this->actingAs($this->admin)->post("/users/convert/{$staff->id}", ['direction' => 'to_client']);
 
     expect(File::query()->where('uploaded_by', $staff->id)->count())->toBe(1);
+});
+
+/*
+ * A client sees every folder they created, and every file directly in it.
+ * Folders a staff member made hold other people's files, so after a
+ * conversion the new client saw those, other clients' files included.
+ */
+test('demoting hands the folders they made as staff to whoever converted them', function () {
+    $staff = User::factory()->role(SystemRole::Uploader)->create();
+    $folder = makeFolder('Client deliveries');
+    $folder->forceFill(['created_by' => $staff->id])->save();
+    $someoneElses = File::factory()->create([
+        'uploaded_by' => $this->admin->id, 'folder_id' => $folder->id, 'name' => 'for-another-client',
+        'original_name' => 'x.pdf', 'mime_type' => 'application/pdf', 'size' => 10,
+    ]);
+
+    $this->actingAs($this->admin)->post("/users/convert/{$staff->id}", ['direction' => 'to_client']);
+
+    $staff->refresh();
+
+    expect($folder->refresh()->created_by)->toBe($this->admin->id)
+        ->and(Folder::query()->visibleToClient($staff)->whereKey($folder->id)->exists())->toBeFalse()
+        ->and(File::query()->visibleToClient($staff)->whereKey($someoneElses->id)->exists())->toBeFalse();
 });
 
 /*
@@ -477,4 +501,21 @@ test('promoting a provider-created client with a password moves it to local sign
     expect($client->isStaff())->toBeTrue()
         ->and($client->auth_source)->toBe(AuthSource::Local)
         ->and(Hash::check('correct-horse-battery-staple', $client->password))->toBeTrue();
+});
+
+// A conversion makes an account of the other kind, so it needs the
+// permission that making one needs, not only the two edit permissions.
+test('promoting a client needs create_users and demoting staff needs create_clients', function () {
+    $client = User::factory()->client()->create();
+    $staff = User::factory()->create(['role_id' => convertRoleId(SystemRole::Uploader)]);
+
+    $this->actingAs(accountManager(without: ['create_users']))
+        ->post("/users/convert/{$client->id}", ['direction' => 'to_staff', 'role_id' => convertRoleId(SystemRole::Uploader)])
+        ->assertForbidden();
+    expect($client->fresh()->isClient())->toBeTrue();
+
+    $this->actingAs(accountManager(without: ['create_clients']))
+        ->post("/users/convert/{$staff->id}", ['direction' => 'to_client'])
+        ->assertForbidden();
+    expect($staff->fresh()->isStaff())->toBeTrue();
 });

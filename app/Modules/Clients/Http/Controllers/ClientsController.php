@@ -8,10 +8,11 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Modules\Audit\Action;
 use App\Modules\Audit\ActivityLogger;
+use App\Modules\Clients\ClientCustomFieldInput;
 use App\Modules\Clients\ClientAccounts;
-use App\Modules\Clients\ClientCustomFieldType;
 use App\Modules\Clients\ClientStorageUsage;
 use App\Modules\Files\Access\StaffLibraryScope;
+use App\Modules\Mcp\OAuth\Grants;
 use App\Modules\Platform\Localization\DateInput;
 use App\Modules\Platform\Seats\SeatAllowance;
 use App\Modules\Clients\Models\ClientCustomField;
@@ -32,8 +33,11 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
+use App\Modules\Identity\Social\ProviderLinks;
+use App\Modules\Identity\AuthSource;
 
 /**
  * Client management — the recipients files are shared with. Available
@@ -155,7 +159,7 @@ class ClientsController extends Controller
             'password' => ['required', 'confirmed', Password::defaults()],
             'storage_quota_mb' => ['nullable', 'integer', 'min:0'],
             'expires_at' => ['nullable', 'string', 'date'],
-        ], $this->customFieldRules()));
+        ], app(ClientCustomFieldInput::class)->rules()));
 
         $creator = $request->user();
         assert($creator !== null);
@@ -192,7 +196,7 @@ class ClientsController extends Controller
             $creator->assignedClients()->attach($client->id);
         }
 
-        $this->saveCustomFieldValues($client, $validated['custom_field_values'] ?? []);
+        app(ClientCustomFieldInput::class)->writeAll($client, $validated['custom_field_values'] ?? []);
 
         if ($this->settings->get(Setting::EmailNotificationsEnabled) === true) {
             $client->notify(new ClientWelcomeNotification);
@@ -275,7 +279,7 @@ class ClientsController extends Controller
             'password' => ['nullable', 'confirmed', Password::defaults()],
             'storage_quota_mb' => ['nullable', 'integer', 'min:0'],
             'expires_at' => ['nullable', 'string', 'date'],
-        ], $this->customFieldRules()));
+        ], app(ClientCustomFieldInput::class)->rules()));
 
         $editor = $request->user();
         assert($editor !== null);
@@ -318,17 +322,38 @@ class ClientsController extends Controller
         // Inside the branch, not above it: an installation at its cap must
         // still be able to rename a client it already has.
         if ($client->account_requested && $validated['active']) {
+            // Approval has its own permission. Without this, edit_clients
+            // alone approved requests and approve_account_requests decided
+            // nothing for anybody who could edit clients.
+            if (! $editor->can('approve_account_requests')) {
+                throw ValidationException::withMessages(['active' => __('Approving an account request needs the permission to approve them.')]);
+            }
+
             $this->seats->guardClient('active');
             $client->account_requested = false;
         }
 
         if ($passwordChanged) {
             $client->password = $validated['password'];
+
+            // A password now signs this account in, so it no longer rests
+            // on a provider: the same moment NewPasswordController records,
+            // and what lets ProviderLinks end the links below.
+            if ($client->auth_source === AuthSource::Social) {
+                $client->auth_source = AuthSource::Local;
+            }
+
+            // Whoever held the old one may have connected an assistant with it.
+            app(Grants::class)->revokeAllFor($client, 'password replaced');
         }
 
         $client->save();
 
-        $this->saveCustomFieldValues($client, $validated['custom_field_values'] ?? []);
+        if ($passwordChanged) {
+            app(ProviderLinks::class)->endAllFor($client);
+        }
+
+        app(ClientCustomFieldInput::class)->writeAll($client, $validated['custom_field_values'] ?? []);
 
         $this->activity->log(Action::UserUpdated, subject: $client);
 
@@ -407,51 +432,5 @@ class ClientsController extends Controller
                 'required' => $field->required,
             ])
             ->all());
-    }
-
-    /**
-     * @return array<string, array<int, mixed>>
-     */
-    private function customFieldRules(): array
-    {
-        $rules = [];
-
-        foreach (ClientCustomField::query()->get() as $field) {
-            $key = "custom_field_values.{$field->id}";
-
-            // Checkboxes are never hard-required here — "required" only
-            // drives the asterisk shown on the form, not a forced check.
-            if ($field->type === ClientCustomFieldType::Checkbox) {
-                $rules[$key] = ['nullable', 'boolean'];
-
-                continue;
-            }
-
-            $rules[$key] = [$field->required ? 'required' : 'nullable', 'string', 'max:2000'];
-
-            if ($field->type === ClientCustomFieldType::Select && is_array($field->options)) {
-                $rules[$key][] = Rule::in($field->options);
-            }
-        }
-
-        return $rules;
-    }
-
-    /**
-     * @param  array<int, mixed>  $values  field id => submitted value
-     */
-    private function saveCustomFieldValues(User $client, array $values): void
-    {
-        foreach (ClientCustomField::query()->get() as $field) {
-            $submitted = $values[$field->id] ?? null;
-            $value = $field->type === ClientCustomFieldType::Checkbox
-                ? ($submitted ? '1' : '0')
-                : (is_string($submitted) ? $submitted : null);
-
-            ClientCustomFieldValue::query()->updateOrCreate(
-                ['client_custom_field_id' => $field->id, 'user_id' => $client->id],
-                ['value' => $value === '' ? null : $value],
-            );
-        }
     }
 }

@@ -87,7 +87,8 @@ list for your account.
 | `set_file_expiration_date` | set `expires_at` when editing |
 | `set_file_categories` | set `categories` when editing |
 | `limit_downloads` | set `download_limit` and `download_limit_scope` when editing |
-| `upload_public` | set `public` when editing |
+| `upload_public` | set `public` when editing, and upload into a public folder |
+| `upload_to_public_folders` | upload into a public folder |
 | `upload` / `edit_files` / `edit_others_files` | read and write a file's comments |
 | `manage_clients` | list clients |
 | `create_clients` / `edit_clients` / `delete_clients` | create, read and edit, delete clients; `edit_clients` also sets a client's password and removes their two-factor authentication |
@@ -97,12 +98,15 @@ list for your account.
 | `manage_users` | list staff accounts and the roles you may assign |
 | `create_users` / `edit_users` / `delete_users` | create, read and edit, delete staff accounts; `edit_users` also sets an account's password and removes its two-factor authentication |
 
+A field your token may not set is left as it was rather than refusing the edit, the same as on the
+web. So a token without `upload_public` that sends `"public": true` gets a `200` and a file that is
+still private: check the response rather than the status.
+
 There is no ability for *writing* a comment. Who may comment is an installation setting rather than
 a per-role permission, so the file abilities are the gate — the same question the web asks, which is
 "can you see this file". Removing somebody *else's* comment sits there too, because the same
 endpoint also lets an author remove their own within the editing window and that is not moderation;
-it additionally requires the token's owner to hold `moderate_comments`, checked live against the
-account rather than carried by the token.
+it additionally requires `moderate_comments`, on the token as well as on its owner's role.
 
 **`edit_clients` and `edit_users` are control of the accounts they reach.** Setting a password and
 removing a second factor are what an administrator does for somebody who is locked out, so a token
@@ -111,9 +115,13 @@ edit, and do what that account can do. Give these abilities to a token only when
 holder with those accounts themselves. Your *own* credentials are never reachable this way (see
 "Staff accounts").
 
-Where an endpoint accepts several — `edit_files` *or* `edit_others_files` — holding either is enough,
-and which one applies to a given file depends on whether you uploaded it. For a folder, it depends
-on whether you created it.
+Where an endpoint accepts several — `edit_files` *or* `edit_others_files` — holding either gets the
+request in, and then the one that applies to the file must be on the token: `edit_files` for a file
+you uploaded, `edit_others_files` for anybody else's. For a folder, it depends on whether you created
+it. A token never borrows an ability from its owner's role, even one the owner holds.
+
+The one exception is moderation: a token with `moderate_comments` may read the comments it moderates
+without also holding a file ability, as long as its owner's role can read files.
 
 Every operation in the OpenAPI document names its own requirement.
 
@@ -427,8 +435,11 @@ section sits behind `manage_users` and each button behind its own key.
 ### Three rules that will refuse you
 
 **You cannot hand out authority you do not hold.** `role_id` must name a role you could grant
-yourself: a caller who is not an administrator may not create one, nor assign any role carrying a
-permission they lack, nor touch an account whose role already outranks them (that one is a `403`).
+yourself: a caller may not create an administrator, nor assign any role carrying a permission they
+lack, nor touch an account whose role already outranks them (that one is a `403`). "What you hold"
+is what your token holds, for an administrator too: an account the token creates can sign in on the
+web with no token in the way, so a token that manages staff must itself hold the abilities their
+roles carry, and only a token holding every ability may create or manage an administrator.
 `GET /roles` lists exactly what is available to you, so the safe move is to read it rather than
 guess an id.
 

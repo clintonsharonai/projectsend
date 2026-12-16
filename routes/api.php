@@ -59,7 +59,7 @@ Route::get('openapi.json', OpenApiController::class)
     ->middleware('throttle:api')
     ->name('api.openapi');
 
-Route::middleware(['auth:sanctum', 'api-active', 'staff-token'])->group(function () {
+Route::middleware(['auth:sanctum', 'api-active', 'staff-token', 'token-ceiling'])->group(function () {
     Route::get('me', MeController::class)->name('api.me');
 
     // Revokes only the token that made the call. Revoking someone else's
@@ -327,7 +327,8 @@ Route::middleware(['auth:sanctum', 'api-active', 'staff-token'])->group(function
         Route::post('groups/{group}/members', [GroupMembersController::class, 'store'])
             ->name('api.groups.members.store');
         Route::delete('groups/{group}/members/{member}', [GroupMembersController::class, 'destroy'])
-            ->name('api.groups.members.destroy');
+            ->name('api.groups.members.destroy')
+            ->whereNumber('member');
     });
 
     /*

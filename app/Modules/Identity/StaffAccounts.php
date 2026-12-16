@@ -10,11 +10,15 @@ use App\Modules\Audit\ActivityLogger;
 use App\Modules\Files\Access\StaffLibraryScope;
 use App\Modules\Identity\Erasure\ErasureSchedule;
 use App\Modules\Identity\Models\Role;
+use App\Modules\Mcp\OAuth\Grants;
 use App\Modules\Platform\Seats\SeatAllowance;
+use App\Modules\Identity\Permissions\Permission;
 use App\Modules\Identity\Permissions\PermissionChecker;
 use App\Modules\Identity\Permissions\SystemRole;
 use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
+use App\Modules\Identity\Social\ProviderLinks;
+use App\Modules\Identity\AuthSource;
 
 /**
  * Creating, changing and deleting staff accounts — the rules and the side
@@ -60,25 +64,33 @@ class StaffAccounts
      * and an account may edit its own.
      *
      * An administrator holds every permission by construction and is
-     * never client-scoped, so this is always true for them and the admin
-     * experience is unchanged.
+     * never client-scoped, so on the web this is always true for them.
+     * On an API token it is not: `grantedKeys()` is what the token holds,
+     * and an account the token creates signs in on the web with no token
+     * in the way. So an administrator's token hands out only what it holds,
+     * the administrator role only when it holds every key, the same rule as
+     * anybody's.
      */
     public function mayGrant(User $actor, Role $role): bool
     {
-        if ($actor->role?->is_administrator === true) {
-            return true;
+        if ($actor->role?->is_administrator !== true) {
+            if ($role->is_administrator) {
+                return false;
+            }
+
+            if ($actor->isClientScoped() && ! $role->client_scoped) {
+                return false;
+            }
         }
 
-        if ($role->is_administrator) {
-            return false;
-        }
-
-        if ($actor->isClientScoped() && ! $role->client_scoped) {
-            return false;
-        }
-
+        $known = array_map(fn (Permission $permission): string => $permission->value, Permission::cases());
         $held = $this->permissions->grantedKeys($actor);
-        $granting = $role->permissions()->pluck('permission')->all();
+
+        // Keys no longer in the vocabulary grant nothing, so they are not
+        // asked about (PermissionChecker ignores them the same way).
+        $granting = $role->is_administrator
+            ? $known
+            : array_intersect($role->permissions()->pluck('permission')->all(), $known);
 
         return array_diff($granting, $held) === [];
     }
@@ -148,7 +160,8 @@ class StaffAccounts
      * that account either. Without this, a non-administrator holding
      * manage_users could still rename, deactivate or delete an
      * administrator — the role picker would refuse the role, but everything
-     * around it would go through.
+     * around it would go through. A client-scoped actor is held to reach as
+     * well as authority: see the second half.
      */
     public function guardTarget(User $actor, User $target): void
     {
@@ -159,6 +172,19 @@ class StaffAccounts
         $role = $target->role;
 
         abort_unless($role === null || $this->mayGrant($actor, $role), 403);
+
+        // The same rule for reach. A colleague's clients are everything
+        // those clients can see, and whoever can set that colleague's
+        // password, email or two-factor, convert them or delete them and
+        // take their files, can reach all of it. So a client-scoped actor
+        // may act on a colleague only when every client the colleague holds
+        // is one the actor holds too. Two scoped staff on the same role
+        // passed mayGrant() whoever covered more.
+        $reach = $this->library->assignableClientIds($actor);
+
+        if ($reach !== null) {
+            abort_if($target->assignedClients()->whereNotIn('users.id', $reach)->exists(), 403);
+        }
     }
 
     /**
@@ -337,6 +363,13 @@ class StaffAccounts
 
         if ($passwordReplaced) {
             $user->password = $attributes['password'];
+
+            // A password now signs this account in, so it no longer rests
+            // on a provider: the same moment NewPasswordController records,
+            // and what lets ProviderLinks end the links below.
+            if ($user->auth_source === AuthSource::Social) {
+                $user->auth_source = AuthSource::Local;
+            }
         }
 
         $user->save();
@@ -349,6 +382,8 @@ class StaffAccounts
         // own password: both callers refuse that (ownCredentialChanges).
         if ($passwordReplaced) {
             $user->tokens()->delete();
+            app(Grants::class)->revokeAllFor($user, 'password replaced');
+            app(ProviderLinks::class)->endAllFor($user);
         }
 
         if ($assignedClients !== null) {
