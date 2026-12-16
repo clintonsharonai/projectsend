@@ -188,7 +188,7 @@
         "/uploads": {
             "post": {
                 "operationId": "uploads.store",
-                "description": "Declare the filename and size; the response returns an `uploadId`\nused by the remaining steps. The declared size is re-checked against\nthe assembled bytes when the upload completes.\n\nRequires a token with the ability: `upload`.",
+                "description": "Declare the filename and size; the response returns an `uploadId`\nused by the remaining steps. The declared size is re-checked against\nthe assembled bytes when the upload completes.\n\nRequires a token with any of these abilities: `upload`, `upload_only`.",
                 "summary": "Begin a resumable upload",
                 "tags": [
                     "ChunkedUploads"
@@ -308,7 +308,7 @@
         "/uploads/{session}/parts/{part}/sign": {
             "get": {
                 "operationId": "uploads.parts.sign",
-                "description": "Requires a token with the ability: `upload`.",
+                "description": "Requires a token with any of these abilities: `upload`, `upload_only`.",
                 "summary": "Get a short-lived signed URL for one part",
                 "tags": [
                     "ChunkedUploads"
@@ -391,7 +391,7 @@
         "/uploads/{session}/parts/{part}": {
             "put": {
                 "operationId": "uploads.parts.put",
-                "description": "PUT the part's raw bytes to the signed URL returned by the sign\nendpoint. Parts may be sent in any order, and the response's `ETag`\nidentifies the stored part.\n\nRequires a token with the ability: `upload`.",
+                "description": "PUT the part's raw bytes to the signed URL returned by the sign\nendpoint. Parts may be sent in any order, and the response's `ETag`\nidentifies the stored part.\n\nRequires a token with any of these abilities: `upload`, `upload_only`.",
                 "summary": "Upload one part",
                 "tags": [
                     "ChunkedUploads"
@@ -502,7 +502,7 @@
         "/uploads/{session}/parts": {
             "get": {
                 "operationId": "uploads.parts.index",
-                "description": "Requires a token with the ability: `upload`.",
+                "description": "Requires a token with any of these abilities: `upload`, `upload_only`.",
                 "summary": "List the parts already received, so an interrupted upload can resume\nrather than start again",
                 "tags": [
                     "ChunkedUploads"
@@ -543,7 +543,7 @@
         "/uploads/{session}/complete": {
             "post": {
                 "operationId": "uploads.complete",
-                "description": "Requires a token with the ability: `upload`.",
+                "description": "Requires a token with any of these abilities: `upload`, `upload_only`.",
                 "tags": [
                     "ChunkedUploads"
                 ],
@@ -601,7 +601,7 @@
         "/uploads/{session}": {
             "delete": {
                 "operationId": "uploads.destroy",
-                "description": "Requires a token with the ability: `upload`.",
+                "description": "Requires a token with any of these abilities: `upload`, `upload_only`.",
                 "tags": [
                     "ChunkedUploads"
                 ],
@@ -2028,7 +2028,7 @@
             },
             "post": {
                 "operationId": "files.store",
-                "description": "Send the file as multipart form data. The maximum accepted size is\nthis installation's configured upload limit; larger or unreliable\nuploads should use the resumable `/uploads` endpoints instead.\n\nThe stored content type is detected from the uploaded bytes, not from\nthe declared `Content-Type`.\n\nRequires a token with the ability: `upload`.",
+                "description": "Send the file as multipart form data. The maximum accepted size is\nthis installation's configured upload limit; larger or unreliable\nuploads should use the resumable `/uploads` endpoints instead.\n\nThe stored content type is detected from the uploaded bytes, not from\nthe declared `Content-Type`.\n\nRequires a token with any of these abilities: `upload`, `upload_only`.",
                 "summary": "Upload a file in a single request",
                 "tags": [
                     "Files"
@@ -3766,6 +3766,141 @@
                                 }
                             }
                         }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/AuthenticationException"
+                    }
+                }
+            }
+        },
+        "/tokens": {
+            "post": {
+                "operationId": "tokens.store",
+                "description": "The plaintext secret is returned once, in this response, and never\nstored \u2014 the database holds a SHA-256 hash, as on the web screen. The\nminted token may carry any ability the caller holds, except\n`create_api_tokens` itself.\n\nPass `folder_id` to bind the token to a single folder: the upload path\nthen forces every file it stores into that folder, ignoring any\n`folder_id` the caller sends at upload time. This is the programmatic\ntwin of the customer-tokens screen \u2014 pair it with the `upload_only`\nability for a token that can only push files into one folder.\n\nRequires a token with the ability: `create_api_tokens`.",
+                "summary": "Create a new API token for the calling user",
+                "tags": [
+                    "Tokens"
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {
+                                        "type": "string",
+                                        "maxLength": 255
+                                    },
+                                    "abilities": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "string",
+                                            "enum": [
+                                                ""
+                                            ]
+                                        },
+                                        "minItems": 1
+                                    },
+                                    "folder_id": {
+                                        "type": [
+                                            "integer",
+                                            "null"
+                                        ],
+                                        "description": "Optional folder binding: a token with a folder_id is a customer\nupload token \u2014 the API forces every upload it makes into that\nfolder. Omit it for an ordinary (unbound) token."
+                                    },
+                                    "never_expires": {
+                                        "type": "boolean"
+                                    },
+                                    "expires_in_days": {
+                                        "type": [
+                                            "integer",
+                                            "null"
+                                        ],
+                                        "minimum": 1,
+                                        "maximum": 365
+                                    }
+                                },
+                                "required": [
+                                    "name",
+                                    "abilities"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": {
+                        "description": "",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {
+                                                    "type": "string"
+                                                },
+                                                "name": {
+                                                    "type": "string"
+                                                },
+                                                "plain_text": {
+                                                    "type": "string"
+                                                },
+                                                "abilities": {
+                                                    "anyOf": [
+                                                        {
+                                                            "type": "string"
+                                                        },
+                                                        {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "string"
+                                                            },
+                                                            "minItems": 0,
+                                                            "maxItems": 0,
+                                                            "additionalItems": false
+                                                        }
+                                                    ]
+                                                },
+                                                "folder_id": {
+                                                    "type": "integer"
+                                                },
+                                                "expires_at": {
+                                                    "type": [
+                                                        "string",
+                                                        "null"
+                                                    ]
+                                                },
+                                                "created_at": {
+                                                    "type": [
+                                                        "string",
+                                                        "null"
+                                                    ]
+                                                }
+                                            },
+                                            "required": [
+                                                "id",
+                                                "name",
+                                                "plain_text",
+                                                "abilities",
+                                                "folder_id",
+                                                "expires_at",
+                                                "created_at"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "data"
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "$ref": "#/components/responses/ValidationException"
                     },
                     "401": {
                         "$ref": "#/components/responses/AuthenticationException"

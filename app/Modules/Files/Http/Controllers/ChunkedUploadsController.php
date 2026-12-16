@@ -38,6 +38,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\PersonalAccessToken;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 /**
@@ -99,7 +100,29 @@ class ChunkedUploadsController extends Controller
         $user = $request->user();
         assert($user !== null);
 
-        $folder = isset($validated['folder_id']) ? Folder::query()->whereKey($validated['folder_id'])->first() : null;
+        // A folder-bound token (a customer upload token) writes only into its
+        // bound folder, exactly as on POST /files: the request's folder_id is
+        // ignored, and neither a new version of an existing file nor a
+        // relative path (which creates subfolders) is accepted. If the bound
+        // folder no longer exists the upload fails closed, not to root. The
+        // browser flow has no personal access token, so it is never bound.
+        /** @var object|null $token */
+        $token = $user->currentAccessToken();
+        $boundFolderId = $token instanceof PersonalAccessToken ? $token->folder_id : null;
+
+        if ($boundFolderId !== null) {
+            if (isset($validated['previous_file_id']) || isset($validated['relative_path'])) {
+                throw ValidationException::withMessages([
+                    'folder_id' => __('This token uploads new files into its own folder only.'),
+                ]);
+            }
+
+            $folder = Folder::query()->whereKey($boundFolderId)->first();
+            abort_unless($folder instanceof Folder, 403);
+            $validated['folder_id'] = $folder->id;
+        } else {
+            $folder = isset($validated['folder_id']) ? Folder::query()->whereKey($validated['folder_id'])->first() : null;
+        }
 
         // A client uploading without naming a folder lands in their own,
         // where this installation gives them one. That is what makes the

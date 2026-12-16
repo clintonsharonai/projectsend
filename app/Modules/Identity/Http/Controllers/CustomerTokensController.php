@@ -121,8 +121,7 @@ class CustomerTokensController extends Controller
             : now()->addDays((int) $validated['expires_in_days']);
 
         $token = $user->createToken($validated['name'], [Permission::UploadOnly->value], $expiresAt);
-        $token->accessToken->folder_id = $folder->id;
-        $token->accessToken->save();
+        $token->accessToken->forceFill(['folder_id' => $folder->id])->save();
 
         $this->activity->log(Action::ApiTokenCreated, $user, context: [
             'token_name' => $validated['name'],

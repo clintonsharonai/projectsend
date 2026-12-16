@@ -392,7 +392,11 @@ The scripts model the two-token design exactly:
 
 - **Issuer token** (`PROJECTSEND_ISSUER_TOKEN`) — a long-lived credential for a staff account
   whose role grants `create_api_tokens`. It is the *only* credential that may mint. It is never
-  given to a customer.
+  given to a customer. From ProjectSend 2.8.0 every permission check in an API request is capped
+  at the calling token's own abilities, so the issuer token must carry **both**
+  `create_api_tokens` and `upload_only`; one holding `create_api_tokens` alone gets a 422 when it
+  asks for an `upload_only` token. Add `upload_only` from Settings → API tokens → Edit, signed in
+  as the issuer account.
 - **Customer token** (`PROJECTSEND_TOKEN`) — the short-lived, `upload_only`, folder-bound token
   minted from the issuer token and handed to the customer.
 
@@ -473,6 +477,16 @@ python3 upload_diagnostics.py --customer acme@example.com --file diagnostics.txt
 - **Rate limits** are per token; a diagnostics integration cannot starve anything else.
 - **`POST /files` is not idempotent** — a retried POST that already succeeded creates a second
   file. The scripts' registry is the guard against accidental double-mints.
+- **Chunked uploads honour the binding too** (from the 2.10.0 merge). `POST /uploads` with a
+  folder-bound token forces the bound folder and refuses `relative_path` and `previous_file_id`
+  with a 422. Before that, a customer token could start a chunked upload in any folder its issuer
+  could write to.
+- **Bound folders must not be public.** From 2.4.1 upstream treats an upload into an effectively
+  public folder as publishing, which needs `upload_public`, and customer tokens never carry it,
+  so an upload into a public bound folder gets a 403.
+- **Regression tests:** `tests/Feature/Api/CustomerTokensTest.php` pins minting, the
+  no-chaining ceiling, folder binding on both upload paths, read refusal and the GUI. Run it
+  after every upstream merge.
 
 ---
 

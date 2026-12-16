@@ -40,6 +40,7 @@ use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\PersonalAccessToken;
 
 /**
  * Read access to the file library.
@@ -275,7 +276,9 @@ class FilesController extends Controller
         // bound folder: the request's folder_id is ignored and the bound one
         // is forced, so the customer cannot steer the upload elsewhere. If the
         // bound folder no longer exists the upload fails closed, not to root.
-        $boundFolderId = $user->currentAccessToken()?->folder_id;
+        /** @var object|null $token */
+        $token = $user->currentAccessToken();
+        $boundFolderId = $token instanceof PersonalAccessToken ? $token->folder_id : null;
 
         if ($boundFolderId !== null) {
             $folder = Folder::query()->whereKey($boundFolderId)->first();

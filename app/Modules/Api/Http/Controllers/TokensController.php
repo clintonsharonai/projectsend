@@ -115,8 +115,7 @@ class TokensController extends Controller
         $accessToken = $token->accessToken;
 
         if ($folderId !== null) {
-            $accessToken->folder_id = $folderId;
-            $accessToken->save();
+            $accessToken->forceFill(['folder_id' => $folderId])->save();
         }
 
         $this->activity->log(Action::ApiTokenCreated, $user, context: [
