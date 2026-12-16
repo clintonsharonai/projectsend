@@ -71,7 +71,7 @@ conflicts, re-run the update, and re-deploy. See
 | Sample scripts | `docs/diagnostics/scripts/` in the fork |
 | Server clone | `/root/projectsend-src` on `fs.sharonai.cloud` |
 | Deploy key | `/root/.ssh/projectsend-repo` (on the server) |
-| Live app | Docker container `projectsend-app-1`, app at `/var/www/html` |
+| Live app | Docker container `projectsend-app-1`, image `projectsend-shaz:<version>-N` built from this fork (`docker/shaz/Dockerfile`), compose at `/root/projectsend/compose.yaml` |
 | Working copy | `scratch/projectsend/` (this OneDrive folder — mirrors the fork's `docs/diagnostics/`) |
 | Credentials | `scratch/projectsend/details` (SSH + fork + deploy key) |
 
@@ -260,58 +260,48 @@ GIT_SSH_COMMAND="ssh -i /root/.ssh/projectsend-repo -o StrictHostKeyChecking=no 
   git push origin main
 ```
 
-### Deploying the merged code to the live container
+### Deploying: build an image, point compose at it
 
-The container runs the code from `/var/www/html`. To deploy a new build:
+From 2.10.0 (16/12/2026) the live app runs a **SharonAI image** built from this fork
+(`docker/shaz/Dockerfile`): the official `projectsend/projectsend:<version>` image with the
+fork's code overlaid and the frontend rebuilt inside the build (Node 24 stage). Nothing is
+copied into a running container any more. That old `docker cp` method kept the fork only in
+the container's writable layer, so any recreate (`docker compose pull`/`up`, a new image)
+silently dropped it.
+
+On the server (`fs.sharonai.cloud`):
 
 ```bash
-# 1. Back up the .env (it is a symlink to storage/.env — do not overwrite it):
-docker exec projectsend-app-1 sh -lc "cp /var/www/html/.env /tmp/env-backup-$(date +%s)"
-
-# 2. Package the new code (exclude runtime state) and ship it in:
+# 1. Fetch the branch to deploy into the server clone and export it clean.
 cd /root/projectsend-src
-tar czf /root/ps-main.tar.gz --exclude=.git --exclude=vendor --exclude=node_modules \
-  --exclude=public/build --exclude=storage --exclude=.env .
-docker cp /root/ps-main.tar.gz projectsend-app-1:/tmp/
-docker exec projectsend-app-1 sh -lc "cd /var/www/html && tar xzf /tmp/ps-main.tar.gz"
+git fetch https://github.com/clintonsharonai/projectsend.git main
+C=$(git rev-parse FETCH_HEAD)
+rm -rf /root/ps-build/src && mkdir -p /root/ps-build/src && git archive $C | tar -x -C /root/ps-build/src
 
-# 3. Rebuild the frontend (Node is NOT in the container — build on a host with Node 24,
-#    then ship public/build in the same way). See "Building the frontend" below.
+# 2. Build. BASE_VERSION = the upstream release merged into the branch; bump the -N suffix
+#    for every rebuild of the same version.
+docker pull projectsend/projectsend:2.10.0
+docker build -f /root/ps-build/src/docker/shaz/Dockerfile \
+  --build-arg BASE_VERSION=2.10.0 --build-arg COMMIT=$C --build-arg REF=shaz-2.10.0-1 \
+  -t projectsend-shaz:2.10.0-1 /root/ps-build/src
 
-# 4. Run the update. This runs any new migrations, syncs system roles, clears/rebuilds
-#    caches, and — critically — records the applied version so the "update has not been run"
-#    banner does not appear:
-docker exec projectsend-app-1 sh -lc "cd /var/www/html && php artisan projectsend:update"
-
-# 5. Restart PHP-FPM (the image ships opcache.validate_timestamps=Off, so a running
-#    process keeps serving old code until it is restarted):
-docker exec projectsend-app-1 sh -lc "pkill -TERM -f '[p]hp-fpm: master'"
+# 3. Back up first (DB dump, storage, compose.yaml; `docker commit` of the running app gives a
+#    one-step rollback image), then set `image:` in /root/projectsend/compose.yaml and recreate.
+#    The entrypoint runs `php artisan projectsend:update` (migrations, roles, caches, applied
+#    version) on start.
+cd /root/projectsend && docker compose up -d --no-deps app
+docker compose logs app | grep -E "Updated from|DONE|ready to handle"
 ```
 
-> **The version banner.** ProjectSend compares the code version (`config/projectsend.version`)
-> against a `applied_version` setting in the DB. If they differ, signed-in users with
-> `view_system_info` see "Version X is installed, but the update has not been run." Running
-> `php artisan projectsend:update` records the applied version and clears it. (Recreating the
-> container with `docker compose up -d --force-recreate` triggers the same update via the
-> entrypoint; running the command directly is the equivalent and is what we use.)
+Rollback: a newer database cannot go back to older code, so restore the DB dump and the
+`storage/` tarball as well as switching `image:` back.
 
-### Building the frontend
-
-The container has no Node. The frontend is built on a host with **Node 24** and shipped in:
-
-```bash
-# On the build host (e.g. a Mac), in a checkout of the fork at the target commit:
-npm install          # or: npm ci
-npm run build        # emits public/build
-# Ship public/build into the container the same way as the code tar:
-tar czf build.tar.gz -C public build
-docker cp build.tar.gz projectsend-app-1:/tmp/
-docker exec projectsend-app-1 sh -lc "rm -rf /var/www/html/public/build && tar xzf /tmp/build.tar.gz -C /var/www/html/public"
-```
+`config/build.php` in the image records the commit and the `REF` (System information shows it).
 
 Watch for **new frontend dependencies** in upstream releases (e.g. 2.6.0 added
-`react-image-crop` for the logo-crop feature) — `npm install` picks them up, but a stale
-`node_modules` will fail the build with "Rollup failed to resolve import …".
+`react-image-crop`). `npm ci` in the build picks them up from the merged `package-lock.json`.
+If upstream ever changes `composer.json`, merge it as usual: the image takes `vendor/` from the
+base release, which already matches.
 
 ---
 
