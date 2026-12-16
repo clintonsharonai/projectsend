@@ -36,15 +36,16 @@ WORKDIR /var/www/html
 
 # Overlay the fork onto the release. The fork only adds and modifies files
 # relative to the upstream release it merged, so nothing needs deleting.
+# CHANGELOG.md is export-ignored by git archive and unchanged by the fork:
+# the base image's copy is the right one. Only docs/api is served by the app.
 COPY --chown=www-data:www-data app/ app/
 COPY --chown=www-data:www-data bootstrap/app.php bootstrap/providers.php bootstrap/preflight.php bootstrap/
 COPY --chown=www-data:www-data config/ config/
 COPY --chown=www-data:www-data database/ database/
-COPY --chown=www-data:www-data docs/ docs/
+COPY --chown=www-data:www-data docs/api/ docs/api/
 COPY --chown=www-data:www-data lang/ lang/
 COPY --chown=www-data:www-data resources/ resources/
 COPY --chown=www-data:www-data routes/ routes/
-COPY --chown=www-data:www-data CHANGELOG.md artisan ./
 
 RUN rm -rf public/build
 COPY --from=assets --chown=www-data:www-data /src/public/build public/build
